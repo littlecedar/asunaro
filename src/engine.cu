@@ -1002,6 +1002,7 @@ struct Engine {
     cublasLtMatrixLayout_t Ad = nullptr, Bd = nullptr, Cd = nullptr;
     cublasLtMatmulAlgo_t algo{};
     size_t ws = 0;
+    int half = 0;
   };
   std::map<std::array<int, 4>, LtPlan> lt_cache;
   void* ws_buf = nullptr;
@@ -1233,9 +1234,15 @@ void Engine::pack_w(bf16* Wp, int rows, int C) {
 
 void Engine::gemm_lt(bf16* Wp, bf16* x, bf16* y, int out, int rows, int K) {
   LtPlan& p = lt_plan(out, rows, K, 0);
-  float alpha = 1.f, beta = 0.f;
-  CUBLAS_CHECK(cublasLtMatmul(lt, p.op, &alpha, Wp, p.Ad, x, p.Bd, &beta, y, p.Cd, y, p.Cd,
-                              &p.algo, ws_buf, p.ws, g_stream));
+  if (p.half) {
+    __half alpha = __float2half(1.f), beta = __float2half(0.f);
+    CUBLAS_CHECK(cublasLtMatmul(lt, p.op, &alpha, Wp, p.Ad, x, p.Bd, &beta, y, p.Cd, y, p.Cd,
+                                &p.algo, ws_buf, p.ws, g_stream));
+  } else {
+    float alpha = 1.f, beta = 0.f;
+    CUBLAS_CHECK(cublasLtMatmul(lt, p.op, &alpha, Wp, p.Ad, x, p.Bd, &beta, y, p.Cd, y, p.Cd,
+                                &p.algo, ws_buf, p.ws, g_stream));
+  }
 }
 
 void Engine::gemm(bf16* Wp, bf16* x, bf16* y, int out, int rows, int K) {
@@ -1623,7 +1630,7 @@ int main(int argc, char** argv) {
   int logitsat = -1;
   bool logitsall = false;
   bool prof_flag = false, xg_flag = true, graph_flag = true, mp_flag = false;
-  int chunk_flag = 1024;  // measured best at 1k and 8k on this box
+  int chunk_flag = 512;  // sweep knee at both 1k and 8k on this box
   bool warm_flag = true;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];

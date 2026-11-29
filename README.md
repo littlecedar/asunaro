@@ -146,6 +146,11 @@ against 64-position shared-memory K/V tiles — which took 1k from 1077 to 2155 
 from 749 to 1542. What remains: the MoE still issues 256 per-expert GEMM launches per layer;
 grouping them into batched calls is the next step and is not landed.
 
+Peak memory is ~65 GB of working set (19.5 GB checkpoint mapping, ~49 GB of BF16 expert
+copies, the rest dense casts and context-sized scratch). Chunk size does not change it — every
+scratch buffer is sized by context, not by chunk — so 65 GB is the floor on this box whatever
+chunking a caller chooses.
+
 Two costs the table hides. The engine pays a one-time ~11 s cold start in its first layer
 (cuBLASLt planning and lazy fp32 conversions) that a serving engine would move into startup;
 `--warm 0` keeps it in the timed region. Prefill chunking does not help on this tree (chunk
