@@ -123,28 +123,68 @@ NVFP4 experts with MXFP8 on the last four layers), weights on local disk, quiet 
 sampling, temperature 0. Decode/harness: 1024 prompt tokens, 256 generated, single stream.
 Prefill: 1024 and 8192 prompt tokens, timed after a 64-token warm-up forward.
 
-Asunaro: this tree at commit below, decode-step CUDA graph on, prefill chunk 1024.
+Asunaro: this tree at commit below, decode-step CUDA graph on, prefill chunk 512 (the
+measured knee; see below).
 SGLang: `lmsysorg/sglang:inkling-2-mini`, `--tp 1 --context-length 8192`, measured the same day
 on the same node.
 
 | | Asunaro | SGLang |
 |---|---|---|
-| Prefill, 1k prompt | **2155 tok/s** (median of 3; 2149.6–2163.1) | ~8,500 tok/s |
-| Prefill, 8k prompt | **1542 tok/s** (median of 3; 1539.4–1542.5) | not measured |
-| Decode, single stream | **34.4 tok/s** | ~35 tok/s |
+| Prefill, 1k prompt | **2202 tok/s** (median of 3; 2174–2204) | ~8,500 tok/s |
+| Prefill, 8k prompt | **1577 tok/s** (median of 3; 1574–1580) | not measured |
+| Decode, single stream | **40.7 tok/s** | ~35 tok/s |
 | End-to-end 1k+256 | ~9 s excluding cold start, ~20 s cold | 7.3 s |
 | Concurrency 2 | not supported | 58.4 tok/s aggregate |
 
 The 66 tok/s single-stream figure this project was planned around was quoted from a third
 party; running the SGLang arm ourselves on this box gives ~35, so that quote is retired.
 
-**Decode is at parity with the prebuilt engine. Prefill is about four times short of it.**
+**Decode is above parity with the prebuilt engine. Prefill is about four times short of it.**
 Both are measured here, on this machine, with the same checkpoint and the same harness.
 
-What moved prefill this round: a tiled (flash-style) attention kernel — 64 queries per block
-against 64-position shared-memory K/V tiles — which took 1k from 1077 to 2155 tok/s and 8k
-from 749 to 1542. What remains: the MoE still issues 256 per-expert GEMM launches per layer;
-grouping them into batched calls is the next step and is not landed.
+## What was tried and disproved
+
+Four hypotheses explained the prefill gap. All four were tested on the real pass and none of
+them survived; the record is kept because the next person will have the same four ideas.
+
+**1. Prefill is bound by weight traffic, so bigger chunks win.** Wrong in direction. Across
+chunk sizes 256 → 8192 the predicted weight traffic at an 8k prompt falls 32× (422 GB to
+13 GB) while throughput moves 11 % — and the largest chunk is the *slowest*. Measured medians
+of three: 1496, 1574, 1546, 1490, 1427, 1412 tok/s for chunks 256, 512, 1024, 2048, 4096,
+8192. The knee is 512, which is now the default. Larger chunks lose because attention work
+per token grows with chunk length, not because traffic falls.
+
+**2. `CUBLAS_COMPUTE_16F` on the projections.** Neutral. At 512 rows the q projection takes
+0.64/0.78 ms with 16F compute against 0.65/0.78 with 32F; prefill 0.465 s against 0.471.
+cuBLASLt already selects a tensor-core kernel; accumulation precision was never the limit.
+
+**3. The transposed operand layout costs a repack per call.** Refuted by measuring the same
+GEMM in both layouts: the engine's `OP_T` over a row-major `[out, K]` weight gives 75.8 TFLOPS
+hot and 70.8 TFLOPS streaming 24 distinct matrices; a pre-transposed `[K, out]` with `OP_N`
+gives 73.1 and 79.5. Both pick algorithm 21 with zero workspace. No repack exists to remove.
+
+**4. The MoE host loop dominates prefill, and a fused kernel fixes it.** Wrong twice over.
+Routing prefill through the existing cooperative kernel made 1k prefill 17× slower
+(0.477 s → 7.979 s) because that kernel streams expert weights once per (token, slot) pair.
+A purpose-built prefill kernel — one cooperative launch per layer, bucket offsets from the
+device histogram, each weight row resident across its expert's bucket — is correct
+(token-identical gate) but exactly neutral: 1k 0.466 s against 0.467 s, 8k 5.196 s against
+5.196 s, interleaved medians. Removing the host round trip and 256 launches per layer buys
+nothing measurable.
+
+Why the fourth result matters: at a 512-token chunk the layer costs about 4.8 ms while every
+instrumented stage sums to about 2 ms, spread over roughly 48 kernel launches. The prefill
+gap is not one hot kernel. It is the per-layer structure — many small launches and serialised
+stages — and closing it means restructuring the layer, not rewriting a GEMM. Two smaller
+earlier attempts point the same way: a grouped strided-batched expert GEMM was correct and
+neutral, and asking cuBLASLt for more algorithm candidates than its first pick gained nothing
+(it already selects the fast ones).
+
+One measurement trap worth inheriting: the engine's `--profile` stage table is host-side gaps
+between device syncs, and the table printed at the end of a run describes the last forward
+executed, not the pass you think you are reading. Two of the numbers above were first blamed
+on the wrong stage because of it. Judge shape-dependent work by an interleaved A/B on the real
+pass, never by a micro-timing.
 
 Peak memory is ~65 GB of working set (19.5 GB checkpoint mapping, ~49 GB of BF16 expert
 copies, the rest dense casts and context-sized scratch). Chunk size does not change it — every
@@ -153,8 +193,8 @@ chunking a caller chooses.
 
 Two costs the table hides. The engine pays a one-time ~11 s cold start in its first layer
 (cuBLASLt planning and lazy fp32 conversions) that a serving engine would move into startup;
-`--warm 0` keeps it in the timed region. Prefill chunking does not help on this tree (chunk
-1024 = 160.9 tok/s including warm-up, 512 = 88.7, 256 = 82.8 on the 1k prompt).
+`--warm 0` keeps it in the timed region. Prefill chunking has a shallow optimum at 512 tokens
+(see the sweep above); the default now sits there.
 
 Parity holds at every step: greedy decoding matches the reference token for token (32/32 on
 the fixed prompt) and per-layer hidden-state cosine against the reference never drops below
