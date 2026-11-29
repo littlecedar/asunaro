@@ -1524,6 +1524,7 @@ void Engine::forward(const int* host_ids, int S, int qstart, bool record) {
       k_scatter_add<<<cnt, 256, 0, g_stream>>>(moe_out, yg, order, wsel, cnt, e, S * TOPK);
     }
     }
+    if (profile) SYNC("moe_ep");
     k_cast<<<grid1(N), 256, 0, g_stream>>>(moe_out, tmp_bf, N);
     if (L == 0) dump_row("09_moe", tmp_bf + (size_t)(S - 1) * H, 0);
     k_sconv<<<grid1(H), 256, 0, g_stream>>>(tmp_bf, w(pre + "post_mlp_convolution.conv1d.weight"),
