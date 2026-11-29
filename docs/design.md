@@ -54,3 +54,65 @@ so that a wrong turn costs one step rather than the whole spike.
   reference call by call; a drop below 0.995 names the layer before any token diverges.
 - Numbers quoted outside this repository state whether they are measured, quoted, or
   estimated.
+
+## The prefill layer: a rewrite sketch, 2026-11-29
+
+Prefill is the only place the engine is behind (decode 40.7 against ~35 on the same box;
+prefill 2202/1577 against ~8500). Four kernel-level hypotheses were measured and disproved
+(see the README section of that name). What follows is the sizing for the alternative — a
+restructured layer — written so the decision is arithmetic rather than appetite.
+
+### What a layer costs, measured
+
+A 1024-token prompt at chunk 512 is 2 chunks x 48 layer calls = 96 calls in 465 ms, so
+**4.84 ms per layer call**. At 8192 tokens it is 768 calls in 5196 ms, or **6.8 ms per call**
+(the difference is attention growing with KV length).
+
+The instrumented stages inside one call sum to about 2.0 ms at a 512-token chunk: q projection
+0.13-0.19 ms, k and v 0.05 each, attention 0.07, router 0.14-0.24, and roughly a dozen
+elementwise passes in the 0.02-0.20 ms band. That leaves **~2.8 ms per call unattributed**.
+That remainder is an upper bound on launch and serialisation slack, not a measurement of it:
+the profiler derives stage times from host gaps between device syncs, so it cannot separate
+"the GPU was busy" from "the GPU was waiting".
+
+### The calls, and which can merge
+
+The layer body has 53 launch sites; a typical sliding-window prefill call executes about 20 of
+them outside MoE, plus up to five per expert inside the host MoE loop (about 640 when all 128
+experts are active), and it takes one device round trip per call for the expert histogram.
+
+| group | launches | mergeable | how |
+|---|---|---|---|
+| RMSNorm and casts | 5-6 | yes | fold the norm and the bf16 conversion into the prologue of the projection that consumes them |
+| post-attention chain | 4 (gate mul, conv, final add, cast) | yes | one elementwise kernel per layer instead of four passes |
+| block bookkeeping (build/put/move/append) | 4 | partly | the ones touching the same buffer fold into one |
+| projections | 9 cuBLAS calls | no | leave to cuBLASLt; measured at 71-95 TFLOPS, already the fast part |
+| MoE host loop | 1 histogram + up to 640 | yes, and proven | one cooperative kernel exists and is gate-correct; it was neutral, so this merge buys nothing by itself |
+| attention | 1 | no | already one kernel per call |
+
+The MoE merge being neutral is the important negative: removing 640 launches and the per-call
+device round trip changed prefill by 0.2 %. So the launch count is not what the 2.8 ms is made
+of, and a rewrite that only merges MoE will not pay.
+
+### Arithmetic for the elementwise merge
+
+A full-tensor elementwise pass at a 512-token chunk moves 512 x 2304 x 2 bytes out and the
+same back, 4.7 MB, which at the box's ~250 GB/s costs about 19 µs. Folding six such passes
+into two removes roughly four round trips, ~0.16 ms per call, or 3 % of 4.84 ms. Real, but
+small — the merge is worth doing as part of a rewrite, never as the reason for one.
+
+### The sizing
+
+The whole opportunity sits in the 2.8 ms remainder:
+
+- If it is launch and tail latency — each small kernel finishing before the next starts, with
+  the GPU idle in between — then a restructured layer that keeps work resident should recover
+  half to most of it: 1k prefill from 2202 to roughly **2900-3800 tok/s** (a 30-70 % gain).
+- If it is real time in kernels whose occupancy is poor at 512 rows, the fix is per-kernel
+  tiling, not launch merging, and the expected win is smaller and unknown until measured.
+
+The two plans differ, so **the first step is not a kernel**: replace the stage timer with
+per-stage CUDA events (recorded on the stream, no per-stage sync) and re-measure one prefill
+call. That is an hour of work and one boot, and it decides between the two plans. Everything
+above is sized on an instrument that cannot yet answer the question it poses.
+
