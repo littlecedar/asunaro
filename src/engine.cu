@@ -2,6 +2,7 @@
 // Stage 3: BF16-dequantized weights, greedy decode, token gate against the HF oracle.
 #include <cuda_runtime.h>
 #include <cooperative_groups.h>
+#include <array>
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
 #include <cublasLt.h>
@@ -995,6 +996,17 @@ struct Engine {
   void gemm(bf16* Wp, bf16* x, bf16* y, int out, int rows, int K);
   void gemm_lt(bf16* Wp, bf16* x, bf16* y, int out, int rows, int K);
   void pack_w(bf16* Wp, int rows, int C);
+
+  struct LtPlan {
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t Ad = nullptr, Bd = nullptr, Cd = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+    size_t ws = 0;
+  };
+  std::map<std::array<int, 4>, LtPlan> lt_cache;
+  void* ws_buf = nullptr;
+  size_t ws_cap = 0;
+  LtPlan& lt_plan(int out, int rows, int K, int f32);
   void set_step_pos(int start) { pv_host[0] = start; qs_host = start; }
   void gemm_f32(float* Wp, float* x, float* y, int out, int rows, int K);
   void forward(const int* host_ids, int S, int qstart, bool record);
@@ -1173,19 +1185,40 @@ float* Engine::wf(const std::string& n) {
   return p;
 }
 
-void Engine::gemm_lt(bf16* Wp, bf16* x, bf16* y, int out, int rows, int K) {
-  float alpha = 1.f, beta = 0.f;
-  cublasLtMatmulDesc_t op;
-  cublasLtMatrixLayout_t Ad, Bd, Cd;
-  CUBLAS_CHECK(cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+Engine::LtPlan& Engine::lt_plan(int out, int rows, int K, int f32) {
+  std::array<int, 4> key{out, rows, K, f32};
+  auto it = lt_cache.find(key);
+  if (it != lt_cache.end()) return it->second;
+  LtPlan p;
+  cudaDataType_t dt = f32 ? CUDA_R_32F : CUDA_R_16BF;
+  CUBLAS_CHECK(cublasLtMatmulDescCreate(&p.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
   cublasOperation_t opT = CUBLAS_OP_T;
-  CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)));
-  CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&Ad, CUDA_R_16BF, K, out, K));
-  CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&Bd, CUDA_R_16BF, K, rows, K));
-  CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&Cd, CUDA_R_16BF, out, rows, out));
-  CUBLAS_CHECK(cublasLtMatmul(lt, op, &alpha, Wp, Ad, x, Bd, &beta, y, Cd, y, Cd, nullptr, nullptr, 0, g_stream));
-  cublasLtMatrixLayoutDestroy(Ad); cublasLtMatrixLayoutDestroy(Bd); cublasLtMatrixLayoutDestroy(Cd);
-  cublasLtMatmulDescDestroy(op);
+  CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)));
+  CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&p.Ad, dt, K, out, K));
+  CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&p.Bd, dt, K, rows, K));
+  CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&p.Cd, dt, out, rows, out));
+  cublasLtMatmulPreference_t pref;
+  CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
+  size_t limit = (size_t)64 << 20;
+  CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                    &limit, sizeof(limit)));
+  cublasLtMatmulHeuristicResult_t heur;
+  int nres = 0;
+  CUBLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(lt, p.op, p.Ad, p.Bd, p.Cd, p.Cd, pref, 1, &heur, &nres));
+  CUBLAS_CHECK(cublasLtMatmulPreferenceDestroy(pref));
+  if (nres < 1) {
+    fprintf(stderr, "no cublasLt algo for out=%d rows=%d k=%d f32=%d\n", out, rows, K, f32);
+    exit(1);
+  }
+  p.algo = heur.algo;
+  p.ws = heur.workspaceSize;
+  if (p.ws > ws_cap) {
+    if (ws_buf) CUDA_CHECK(cudaFree(ws_buf));
+    CUDA_CHECK(cudaMalloc(&ws_buf, p.ws));
+    ws_cap = p.ws;
+  }
+  auto ins = lt_cache.emplace(key, p);
+  return ins.first->second;
 }
 
 void Engine::pack_w(bf16* Wp, int rows, int C) {
@@ -1196,6 +1229,13 @@ void Engine::pack_w(bf16* Wp, int rows, int C) {
   k_enc_q<<<(nb + 255) / 256, 256, 0, g_stream>>>(Wp, w8, s8, nb);
   CUDA_CHECK(cudaGetLastError());
   qpack[Wp] = Pack{w8, s8};
+}
+
+void Engine::gemm_lt(bf16* Wp, bf16* x, bf16* y, int out, int rows, int K) {
+  LtPlan& p = lt_plan(out, rows, K, 0);
+  float alpha = 1.f, beta = 0.f;
+  CUBLAS_CHECK(cublasLtMatmul(lt, p.op, &alpha, Wp, p.Ad, x, p.Bd, &beta, y, p.Cd, y, p.Cd,
+                              &p.algo, ws_buf, p.ws, g_stream));
 }
 
 void Engine::gemm(bf16* Wp, bf16* x, bf16* y, int out, int rows, int K) {
@@ -1212,18 +1252,10 @@ void Engine::gemm(bf16* Wp, bf16* x, bf16* y, int out, int rows, int K) {
 }
 
 void Engine::gemm_f32(float* Wp, float* x, float* y, int out, int rows, int K) {
+  LtPlan& p = lt_plan(out, rows, K, 1);
   float alpha = 1.f, beta = 0.f;
-  cublasLtMatmulDesc_t op;
-  cublasLtMatrixLayout_t Ad, Bd, Cd;
-  CUBLAS_CHECK(cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
-  cublasOperation_t opT = CUBLAS_OP_T;
-  CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)));
-  CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&Ad, CUDA_R_32F, K, out, K));
-  CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&Bd, CUDA_R_32F, K, rows, K));
-  CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&Cd, CUDA_R_32F, out, rows, out));
-  CUBLAS_CHECK(cublasLtMatmul(lt, op, &alpha, Wp, Ad, x, Bd, &beta, y, Cd, y, Cd, nullptr, nullptr, 0, g_stream));
-  cublasLtMatrixLayoutDestroy(Ad); cublasLtMatrixLayoutDestroy(Bd); cublasLtMatrixLayoutDestroy(Cd);
-  cublasLtMatmulDescDestroy(op);
+  CUBLAS_CHECK(cublasLtMatmul(lt, p.op, &alpha, Wp, p.Ad, x, p.Bd, &beta, y, p.Cd, y, p.Cd,
+                              &p.algo, ws_buf, p.ws, g_stream));
 }
 
 int Engine::argmax_logits() {
