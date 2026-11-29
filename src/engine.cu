@@ -572,6 +572,7 @@ __global__ void k_enc_q(const bf16* W, uint8_t* out, uint8_t* scl, int nblk) {
 }
 
 // dense packed NVFP4 GEMV (g folded into the encoder: scale byte carries magnitude)
+__global__ void k_noop() {}
 __global__ void k_gemv_q(const uint8_t* W, const uint8_t* Sc, const bf16* x, bf16* y, int rows, int C) {
   __shared__ float lut[16];
   if (threadIdx.x < 16) lut[threadIdx.x] = c_e2m1[threadIdx.x];
@@ -953,10 +954,19 @@ static Manifest load_manifest(const char* path) {
 static inline unsigned grid1(size_t n) { return (unsigned)((n + 255) / 256); }
 static std::chrono::steady_clock::time_point g_ts;
 static cudaStream_t g_stream = nullptr;
-#define SYNC(tag) do { cudaError_t e_ = cudaDeviceSynchronize(); if (e_ != cudaSuccess) { \
-  fprintf(stderr, "FAIL at %s: %s\n", tag, cudaGetErrorString(e_)); exit(1);} \
-  if (profile) { auto t_ = std::chrono::steady_clock::now(); \
-    fprintf(stderr, "   %-16s %6.2f ms\n", tag, std::chrono::duration<double, std::milli>(t_ - g_ts).count()); g_ts = t_; } } while (0)
+// stage timer: one event per stage boundary, no per-stage device sync, so the stream runs the
+// way it does unprofiled. Intervals are GPU-timeline durations, not host gaps.
+struct StageEv { const char* tag; cudaEvent_t e; };
+static std::vector<StageEv> g_evs;
+static cudaEvent_t g_pool[16384];
+static int g_pooln = 0;
+#define SYNC(tag) do { \
+  if (profile) { \
+    if (!g_pooln) for (int i_ = 0; i_ < 16384; i_++) cudaEventCreateWithFlags(&g_pool[i_], cudaEventDefault); \
+    cudaEvent_t e_ = g_pool[g_pooln++ & 16383]; \
+    cudaEventRecord(e_, g_stream); \
+    g_evs.push_back({tag, e_}); \
+  } } while (0)
 
 // ------------------------------------------------------------------ engine
 struct Engine {
@@ -969,6 +979,7 @@ struct Engine {
   std::vector<float> trace;  // optional per-layer-call last-row hidden states
   bool profile = false;
   bool xgemv = true;
+  int extra_launches = 0;  // --extra N: N empty launches per layer, to price a launch
   bool moe_persist = false;  // 4-kernel path is faster end-to-end on this box; --moe 1 for the cooperative kernel
   const uint8_t* base_ = nullptr;
   int exp_fmt[24][2] = {};
@@ -1569,8 +1580,9 @@ void Engine::forward(const int* host_ids, int S, int qstart, bool record) {
     k_sconv<<<grid1(H), 256, 0, g_stream>>>(tmp_bf, w(pre + "post_mlp_convolution.conv1d.weight"),
                                convhist[set] + 3 * H * 3, projb, S, H);
     k_final_add<<<grid1(N), 256, 0, g_stream>>>(hid, res, projb, S);
+    for (int x_ = 0; x_ < extra_launches; x_++) k_noop<<<1, 32, 0, g_stream>>>();
     if (profile) SYNC("final_add");
-    if (profile) {
+    if (profile && getenv("ASUNARO_LAYER_TRACE")) {
       CUDA_CHECK(cudaDeviceSynchronize());
       auto t = std::chrono::steady_clock::now();
       fprintf(stderr, "  L%d pass%d %6.1f ms\n", L, pass,
@@ -1630,6 +1642,7 @@ int main(int argc, char** argv) {
   int logitsat = -1;
   bool logitsall = false;
   bool prof_flag = false, xg_flag = true, graph_flag = true, mp_flag = false;
+  int extra_launches = 0;
   int chunk_flag = 512;  // sweep knee at both 1k and 8k on this box
   bool warm_flag = true;
   for (int i = 1; i < argc; i++) {
@@ -1675,6 +1688,7 @@ int main(int argc, char** argv) {
   e.profile = prof_flag;
   e.xgemv = xg_flag;
   e.moe_persist = mp_flag;
+  e.extra_launches = extra_launches;
   e.init(model.c_str(), manifest.c_str());
   if (!headtest.empty()) {
     std::vector<float> hf(H);
@@ -1765,6 +1779,23 @@ int main(int argc, char** argv) {
   auto t2 = std::chrono::steady_clock::now();
   double dec_s = std::chrono::duration<double>(t2 - t1).count();
 
+  if (prof_flag && g_evs.size() > 2) {
+    CUDA_CHECK(cudaDeviceSynchronize());
+    std::map<std::string, std::pair<double, int>> agg;
+    double span = 0;
+    for (size_t i = 1; i < g_evs.size(); i++) {
+      float ms = 0;
+      if (cudaEventElapsedTime(&ms, g_evs[i - 1].e, g_evs[i].e) == cudaSuccess) span += ms;
+      auto& a = agg[g_evs[i].tag];
+      a.first += ms;
+      a.second++;
+    }
+    fprintf(stderr, "EVT total stream span %.1f ms over %zu boundaries\n", span, g_evs.size());
+    for (auto& kv : agg)
+      fprintf(stderr, "EVT %-14s %8.1f ms  %5d calls  %6.3f ms/call\n", kv.first.c_str(),
+              kv.second.first, kv.second.second,
+              kv.second.second ? kv.second.first / kv.second.second : 0.0);
+  }
   printf("prefill %.1f tok in %.3f s (%.1f tok/s)\n", (double)prompt.size(), prefill_s,
          prompt.size() / prefill_s);
   printf("decode %d tok in %.3f s (%.2f tok/s)\n", maxnew, dec_s, maxnew / dec_s);
