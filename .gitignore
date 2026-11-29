@@ -13,6 +13,9 @@ compile_commands.json
 # Reference oracle (generated inside the tree, never published)
 oracle/
 
+# Generated from the checkpoint by the manifest step
+src/tensor_index.json
+
 # Weights and caches
 weights/
 models/

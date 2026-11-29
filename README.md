@@ -101,6 +101,16 @@ Flags worth knowing: `--graph 0` disables the decode CUDA graph, `--xgemv 0` fal
 the BF16 expert path, `--moe 1` selects the cooperative MoE kernel, `--chunk N` sets the
 prefill chunk, `--warm 0` keeps the cold-start in the timed region.
 
+The engine reads its tensor layout from a manifest generated from the checkpoint, not from the
+safetensors header at run time. Generate it once, and regenerate it if the checkpoint changes:
+
+```sh
+python3 src/manifest.py /path/to/model-00001-of-00001.safetensors   # writes build/manifest.txt
+```
+
+The manifest records tensor names, dtypes, offsets and the expert-block geometry, so the engine
+never has to know how the checkpoint names its layers.
+
 ## Measured, 2026-11-29
 
 Both engines, one NVIDIA DGX Spark (GB10), one checkpoint (`thinkingmachines/Inkling-2-Mini`,
