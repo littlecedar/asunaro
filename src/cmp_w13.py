@@ -1,7 +1,11 @@
 import numpy as np, sys, torch, os
 sys.path.insert(0, "/work/src")
 from ref import Ref
-CKPT = "/mnt/beegfs/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots/c9d028302cd0f035fdf8e7e91f089a4ce94d2195/model-00001-of-00001.safetensors"
+import os
+_ckpt = os.environ.get("ASUNARO_CKPT")
+if not _ckpt:
+    raise SystemExit("set ASUNARO_CKPT to the model .safetensors path")
+CKPT = _ckpt
 r = Ref(CKPT, device="cpu")
 for L in (0, 20):
     ref = r.EXP(L, "w13")[0].float().numpy()          # expert 0, (2304, 2304)

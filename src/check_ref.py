@@ -8,8 +8,11 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ref import Ref
+import os
 
-MODEL_DIR = "/mnt/beegfs/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots"
+MODEL_DIR = os.environ.get("ASUNARO_SNAPSHOT")
+if not MODEL_DIR:
+    raise SystemExit("set ASUNARO_SNAPSHOT to the checkpoint snapshot directory")
 CKPT = os.path.join(MODEL_DIR, os.listdir(MODEL_DIR)[0], "model-00001-of-00001.safetensors")
 
 

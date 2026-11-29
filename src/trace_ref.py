@@ -6,7 +6,10 @@ from ref import Ref, rmsnorm, BF16, F32, H, NH, D_HEAD, NKV
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "..", "oracle", "trace_ref.pt")
-CKPT = "/mnt/beegfs/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots/c9d028302cd0f035fdf8e7e91f089a4ce94d2195/model-00001-of-00001.safetensors"
+_ckpt = os.environ.get("ASUNARO_CKPT")
+if not _ckpt:
+    raise SystemExit("set ASUNARO_CKPT to the model .safetensors path")
+CKPT = _ckpt
 PROMPT = (
     "Write a short, precise explanation of why the sky is blue. "
     "Mention Rayleigh scattering and the wavelength dependence. "

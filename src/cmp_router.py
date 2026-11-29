@@ -2,7 +2,17 @@ import numpy as np, torch
 g = torch.load("/work/oracle/trace_hf.pt")
 logits = g["L0.router"].float()[-1].numpy()          # last token, 128 logits
 from safetensors import safe_open
-with safe_open("/mnt/beegfs/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots/c9d028302cd0f035fdf8e7e91f089a4ce94d2195/model-00001-of-00001.safetensors", "pt") as f:
+
+
+def _ckpt():
+    import os
+    p = os.environ.get("ASUNARO_CKPT")
+    if not p:
+        raise SystemExit("set ASUNARO_CKPT to the model .safetensors path")
+    return p
+
+
+with safe_open(_ckpt(), "pt") as f:
     bias = f.get_tensor("model.llm.layers.0.mlp.gate.bias").float().numpy()
 sc = 1/(1+np.exp(-logits))
 sel = np.argsort(-(sc+bias))[:8]

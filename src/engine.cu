@@ -954,7 +954,7 @@ static std::chrono::steady_clock::time_point g_ts;
 static cudaStream_t g_stream = nullptr;
 #define SYNC(tag) do { cudaError_t e_ = cudaDeviceSynchronize(); if (e_ != cudaSuccess) { \
   fprintf(stderr, "FAIL at %s: %s\n", tag, cudaGetErrorString(e_)); exit(1);} \
-  if (getenv("ASU_TRACE")) { auto t_ = std::chrono::steady_clock::now(); \
+  if (profile) { auto t_ = std::chrono::steady_clock::now(); \
     fprintf(stderr, "   %-16s %6.2f ms\n", tag, std::chrono::duration<double, std::milli>(t_ - g_ts).count()); g_ts = t_; } } while (0)
 
 // ------------------------------------------------------------------ engine
@@ -1095,7 +1095,6 @@ void Engine::init(const char* model, const char* manifest_path) {
     fflush(stderr);
   }
   alloc_scratch();
-  if (getenv("ASU_INITSYNC")) CUDA_CHECK(cudaDeviceSynchronize());
 }
 
 void Engine::alloc_scratch() {
@@ -1185,7 +1184,6 @@ void Engine::gemm_lt(bf16* Wp, bf16* x, bf16* y, int out, int rows, int K) {
   CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&Bd, CUDA_R_16BF, K, rows, K));
   CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&Cd, CUDA_R_16BF, out, rows, out));
   CUBLAS_CHECK(cublasLtMatmul(lt, op, &alpha, Wp, Ad, x, Bd, &beta, y, Cd, y, Cd, nullptr, nullptr, 0, g_stream));
-  if (getenv("ASU_GEMMSYNC")) CUDA_CHECK(cudaStreamSynchronize(g_stream));
   cublasLtMatrixLayoutDestroy(Ad); cublasLtMatrixLayoutDestroy(Bd); cublasLtMatrixLayoutDestroy(Cd);
   cublasLtMatmulDescDestroy(op);
 }
@@ -1224,7 +1222,6 @@ void Engine::gemm_f32(float* Wp, float* x, float* y, int out, int rows, int K) {
   CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&Bd, CUDA_R_32F, K, rows, K));
   CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&Cd, CUDA_R_32F, out, rows, out));
   CUBLAS_CHECK(cublasLtMatmul(lt, op, &alpha, Wp, Ad, x, Bd, &beta, y, Cd, y, Cd, nullptr, nullptr, 0, g_stream));
-  if (getenv("ASU_GEMMSYNC")) CUDA_CHECK(cudaStreamSynchronize(g_stream));
   cublasLtMatrixLayoutDestroy(Ad); cublasLtMatrixLayoutDestroy(Bd); cublasLtMatrixLayoutDestroy(Cd);
   cublasLtMatmulDescDestroy(op);
 }
@@ -1252,6 +1249,7 @@ void Engine::forward(const int* host_ids, int S, int qstart, bool record) {
   size_t N = (size_t)S * H;
   int nb = 0;
   auto t_last = std::chrono::steady_clock::now();
+  g_ts = t_last;
 
   auto record_row = [&]() {
     if (!record) return;
@@ -1525,18 +1523,6 @@ void Engine::forward(const int* host_ids, int S, int qstart, bool record) {
       gemm(exp_w2[L] + (size_t)e * H * INTER, actg, yg, H, cnt, INTER);
       k_scatter_add<<<cnt, 256, 0, g_stream>>>(moe_out, yg, order, wsel, cnt, e, S * TOPK);
     }
-    }
-    if (getenv("ASU_MOE_DBG") && L == 0 && S == 1) {
-      CUDA_CHECK(cudaStreamSynchronize(g_stream));
-      auto wr = [&](const char* nm, const void* p, size_t bytes) {
-        std::vector<char> b(bytes);
-        CUDA_CHECK(cudaMemcpy(b.data(), p, bytes, cudaMemcpyDeviceToHost));
-        FILE* f = fopen(nm, "wb"); fwrite(b.data(), 1, bytes, f); fclose(f);
-      };
-      wr("build/dbg_gug.bin", gug, (size_t)TOPK * 2 * INTER * 2);
-      wr("build/dbg_act.bin", actg, (size_t)TOPK * INTER * 2);
-      wr("build/dbg_y2.bin", yg, (size_t)TOPK * H * 2);
-      wr("build/dbg_moe.bin", moe_out, (size_t)H * 4);
     }
     k_cast<<<grid1(N), 256, 0, g_stream>>>(moe_out, tmp_bf, N);
     if (L == 0) dump_row("09_moe", tmp_bf + (size_t)(S - 1) * H, 0);

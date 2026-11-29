@@ -4,7 +4,17 @@ if "L2.router" not in g:
     print("L2.router absent"); raise SystemExit
 logits = g["L2.router"].float()[-1].numpy()
 from safetensors import safe_open
-with safe_open("/mnt/beegfs/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots/c9d028302cd0f035fdf8e7e91f089a4ce94d2195/model-00001-of-00001.safetensors", "pt") as f:
+
+
+def _ckpt():
+    import os
+    p = os.environ.get("ASUNARO_CKPT")
+    if not p:
+        raise SystemExit("set ASUNARO_CKPT to the model .safetensors path")
+    return p
+
+
+with safe_open(_ckpt(), "pt") as f:
     bias = f.get_tensor("model.llm.layers.2.mlp.gate.bias").float().numpy()
 sc = 1/(1+np.exp(-logits)); v = sc + bias
 order = np.argsort(-v)
