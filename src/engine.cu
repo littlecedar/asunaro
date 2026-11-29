@@ -379,6 +379,52 @@ __global__ void k_attn_res(const float* q, const float* states, float* out, int 
 }
 
 // states (S*n,H) fp32 already normalised per row? no: kernel normalises. logits (S*n,Q) from a GEMM.
+// fused block-residual: row RMS, query dots, softmax and weighted sum in one pass pair,
+// replacing urms (47 MB of traffic), an fp32 GEMV with m=1, and a second 24 MB read
+__global__ void k_attn_res_fused(const float* q, const float* states, float* out, int n, int Q) {
+  int s = blockIdx.x, t = threadIdx.x;
+  extern __shared__ float sh[];
+  float* sm = sh;            // Q*n
+  float* rstd = sm + Q * n;  // n
+  float* red = rstd + n;     // blockDim.x
+  const float* st = states + (size_t)s * n * H;
+  for (int j = 0; j < n; j++) {
+    float ss = 0.f;
+    for (int d = t; d < H; d += blockDim.x) { float v = st[(size_t)j * H + d]; ss += v * v; }
+    red[t] = ss;
+    __syncthreads();
+    for (int off = blockDim.x / 2; off > 0; off >>= 1) { if (t < off) red[t] += red[t + off]; __syncthreads(); }
+    float rj = rsqrtf(red[0] / H + EPS);
+    if (t == 0) rstd[j] = rj;
+    __syncthreads();
+    for (int qi = 0; qi < Q; qi++) {
+      const float* qp = q + (size_t)qi * H;
+      float acc = 0.f;
+      for (int d = t; d < H; d += blockDim.x) acc += qp[d] * st[(size_t)j * H + d] * rj;
+      red[t] = acc;
+      __syncthreads();
+      for (int off = blockDim.x / 2; off > 0; off >>= 1) { if (t < off) red[t] += red[t + off]; __syncthreads(); }
+      if (t == 0) sm[qi * n + j] = red[0] * 0.02083333333f;
+      __syncthreads();
+    }
+  }
+  if (t == 0) {
+    for (int qi = 0; qi < Q; qi++) {
+      float mx = -INFINITY;
+      for (int j = 0; j < n; j++) mx = fmaxf(mx, sm[qi * n + j]);
+      float sum = 0.f;
+      for (int j = 0; j < n; j++) { sm[qi * n + j] = expf(sm[qi * n + j] - mx); sum += sm[qi * n + j]; }
+      for (int j = 0; j < n; j++) sm[qi * n + j] /= sum;
+    }
+  }
+  __syncthreads();
+  for (int d = t; d < H; d += blockDim.x)
+    for (int qi = 0; qi < Q; qi++) {
+      float acc = 0.f;
+      for (int j = 0; j < n; j++) acc += sm[qi * n + j] * st[(size_t)j * H + d] * rstd[j];
+      out[((size_t)qi * gridDim.x + s) * H + d] = acc;
+    }
+}
 __global__ void k_attn_res_apply(const float* logits, const float* states, float* out, int n, int Q) {
   int s = blockIdx.x, t = threadIdx.x;
   extern __shared__ float sh[];
@@ -1325,9 +1371,8 @@ void Engine::forward(const int* host_ids, int S, int qstart, bool record) {
     fclose(f);
   };
   auto attn_res = [&](const float* q, const float* states, float* out, int n, int Q) {
-    k_urms_f32<<<S * n, 256, 256 * 4, g_stream>>>(states, catn, H);
-    gemm_f32(const_cast<float*>(q), catn, arlogits, Q, S * n, H);
-    k_attn_res_apply<<<S, 256, (size_t)(Q + 1) * n * 4, g_stream>>>(arlogits, catn, out, n, Q);
+    size_t shb = (size_t)(Q * n + n + 256) * 4;
+    k_attn_res_fused<<<S, 256, shb, g_stream>>>(q, states, out, n, Q);
   };
   auto msg_gate = [&](const std::string& pre, const float* hsrc, const float* m, float* out) {
     k_urms_f32<<<S, 256, 256 * 4, g_stream>>>(hsrc, sg1, H);
