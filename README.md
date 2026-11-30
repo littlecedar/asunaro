@@ -129,8 +129,8 @@ on the same node.
 
 | | Asunaro | SGLang |
 |---|---|---|
-| Prefill, 1k prompt | **2202 tok/s** (median of 3; 2174–2204) | ~8,500 tok/s |
-| Prefill, 8k prompt | **1577 tok/s** (median of 3; 1574–1580) | not measured |
+| Prefill, 1k prompt | **2363 tok/s** (median of 3; 2353–2376) | ~8,500 tok/s |
+| Prefill, 8k prompt | **1649 tok/s** (median of 2; 1641–1656) | not measured |
 | Decode, single stream | **40.7 tok/s** | ~35 tok/s |
 | End-to-end 1k+256 | ~9 s excluding cold start, ~20 s cold | 7.3 s |
 | Concurrency 2 | not supported | 58.4 tok/s aggregate |
@@ -143,8 +143,10 @@ Both are measured here, on this machine, with the same checkpoint and the same h
 
 ## What was tried and disproved
 
-Four hypotheses explained the prefill gap. All four were tested on the real pass and none of
-them survived; the record is kept because the next person will have the same four ideas.
+Nine hypotheses explained the prefill gap. All nine were tested on the real pass; none of them
+survived. Four of the changes that followed from them were kept because they removed launch
+boundaries or fixed a bandwidth bug, and five were measured flat and reverted. The record is
+kept because the next person will have the same ideas, in the same order.
 
 **1. Prefill is bound by weight traffic, so bigger chunks win.** Wrong in direction. Across
 chunk sizes 256 → 8192 the predicted weight traffic at an 8k prompt falls 32× (422 GB to
@@ -184,6 +186,62 @@ between device syncs, and the table printed at the end of a run describes the la
 executed, not the pass you think you are reading. Two of the numbers above were first blamed
 on the wrong stage because of it. Judge shape-dependent work by an interleaved A/B on the real
 pass, never by a micro-timing.
+
+## The fusion programme, and where it stopped
+
+Four changes landed after that list was written, each gated bit-identical at 32, 256 and 1024
+tokens and each pushed:
+
+| commit | change | 1k prefill | 8k prefill |
+|---|---|---|---|
+| — | starting point | 2202 | 1577 |
+| `61cb629` | depthwise conv parallelised over positions (was one thread per channel, 50 GB/s) | 2322 | 1637 |
+| `9f2794a` | post-MoE cast + conv + residual add fused, four launches to two | 2350 | 1646 |
+| `da3159d` | the dynamic conv given the same fix | 2364 | 1646 |
+| `2164e26` | norm fused with the router cast | 2363 | 1649 |
+
+Five further changes were measured and reverted, all for the same reason:
+
+- **Tensor-core mma attention** (`src/attn_mma.inc`): 2.8x the scalar kernel (0.931 to
+  0.327 ms per call), gates bit-identical at all three lengths, and the wall moved -0.4 % at
+  1k and +0.5 % at 8k. A kernel three times faster changed nothing.
+- **cuBLAS-tiled flash attention**: 2.8 TFLOPS, neutral, because the score matrix has to go
+  through memory.
+- **Prefill CUDA graph** over a whole 512-token chunk: correct (1024/1024 tokens) and neutral,
+  which rules out host launch overhead.
+- **Device-driven MoE** (bucket offsets on device, one cooperative launch): neutral.
+- **k/v conv pair fused**: bit-identical gates and 1.5 % *slower*, because the gather forces
+  out-of-place outputs and the copy-backs cost more than the two boundaries saved.
+
+The model that explains all of it: a layer call costs 4.49 ms, its kernels measure about
+2.8 ms, and the difference is per-kernel drain of roughly **40 µs across forty-odd launch
+boundaries**. Each boundary is paid whether or not the kernel behind it is fast. That is why
+removing boundaries moved the wall and making a kernel faster did not, and why the graph — which
+removes host launches but not the device-side gaps — changed nothing.
+
+## The structural fact this leaves
+
+The pre-attention chain cannot be fused into one kernel without a **hand-written tensor-core
+GEMM**. The projections are cuBLASLt calls, and cuBLAS cannot be called from device code, so
+keeping them inside a fused section kernel means writing the 2304-to-3072 projection by hand —
+the same order of work as the attention kernel that took several boots and then proved
+irrelevant to the wall. That is the next real project here, and it is not a fusion: it is a
+layer rebuilt around one kernel per section. Until someone does that, prefill stays around
+4x behind the prebuilt engine, and this repository says so.
+
+## What is kept even though it is not dispatched
+
+- `src/attn_mma.inc` — the tensor-core attention kernel. Not dispatched because it is neutral,
+  kept because it is the measured proof of the 2.8x and the starting point for a section kernel.
+- `tools/mma_probe.cu` — proves the m16n8k16 fragment mapping against a CPU reference; it is
+  the reason a blind mma kernel worked on its first boot.
+- `tools/stage_probe.cu` — times each kernel alone, the instrument that showed a stage's cost
+  can be the host gap around it rather than its kernel.
+- `tools/norm_probe.cu` — unit-tests the norm against a CPU reference; it caught a fused
+  variant that silently dropped the RMSNorm weight.
+- `src/gate.py` — the token-index gate. A hash says an answer differs; this says which token,
+  which is what a reordering change needs (see docs/design.md).
+
 
 Peak memory is ~65 GB of working set (19.5 GB checkpoint mapping, ~49 GB of BF16 expert
 copies, the rest dense casts and context-sized scratch). Chunk size does not change it — every
