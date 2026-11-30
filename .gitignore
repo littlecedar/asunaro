@@ -35,3 +35,6 @@ __pycache__/
 .vscode/
 *.swp
 .DS_Store
+
+# Agent scratch: cluster addresses and the fence record, never published
+.omp/
