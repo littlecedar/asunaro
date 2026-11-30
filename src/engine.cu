@@ -140,19 +140,20 @@ __global__ void k_sconv_hist(const bf16* x, float* hist, int S, int C) {
 
 // dynamic conv (full layers): taps static + per-token, divisor 3
 __global__ void k_dyn_sconv(const bf16* x, const bf16* statw, const float* dyn, float* hist, bf16* y, int S, int C) {
-  int c = blockIdx.x * blockDim.x + threadIdx.x;
-  if (c >= C) return;
+  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= (size_t)S * C) return;
+  int s = (int)(i / C), c = (int)(i % C);
   int hkv = c / DH;
-  for (int s = 0; s < S; s++) {
-    float xin = __bfloat162float(x[(size_t)s * C + c]);
-    float st[4];
-    for (int q = 0; q < 4; q++) st[q] = __bfloat162float(statw[q * C + c]);
-    const float* dy = dyn + (size_t)s * NKV * 4 + hkv * 4;
-    float acc = (st[0] + dy[0]) * xin + (st[1] + dy[1]) * hist[c * 3 + 2] +
-                (st[2] + dy[2]) * hist[c * 3 + 1] + (st[3] + dy[3]) * hist[c * 3 + 0];
-    hist[c * 3 + 0] = hist[c * 3 + 1]; hist[c * 3 + 1] = hist[c * 3 + 2]; hist[c * 3 + 2] = xin;
-    y[(size_t)s * C + c] = __float2bfloat16((acc + xin) / 3.0f);
-  }
+  float xin = __bfloat162float(x[i]);
+  float h2 = s >= 1 ? __bfloat162float(x[i - C]) : hist[c * 3 + 2];
+  float h1 = s >= 2 ? __bfloat162float(x[i - 2 * C]) : (s == 1 ? hist[c * 3 + 2] : hist[c * 3 + 1]);
+  float h0 = s >= 3 ? __bfloat162float(x[i - 3 * C])
+                    : (s == 2 ? hist[c * 3 + 2] : (s == 1 ? hist[c * 3 + 1] : hist[c * 3 + 0]));
+  float st[4];
+  for (int q = 0; q < 4; q++) st[q] = __bfloat162float(statw[q * C + c]);
+  const float* dy = dyn + (size_t)s * NKV * 4 + hkv * 4;
+  float acc = (st[0] + dy[0]) * xin + (st[1] + dy[1]) * h2 + (st[2] + dy[2]) * h1 + (st[3] + dy[3]) * h0;
+  y[i] = __float2bfloat16((acc + xin) / 3.0f);
 }
 
 // relative states: scale, clip, optional log scale. blockDim 16, grid (S, NH)
@@ -1458,13 +1459,17 @@ void Engine::forward(const int* host_ids, int S, int qstart, bool record) {
     if (full) {
       gemm(w(pre + "self_attn.k_proj.sconv.weight_proj.weight"), xk, dw16, 32, S, H);
       k_cast<<<grid1((size_t)S * 32), 256, 0, g_stream>>>(dw16, dynw, (size_t)S * 32);
-      k_dyn_sconv<<<grid1(NKV * DH), 256, 0, g_stream>>>(kb, w(pre + "self_attn.k_proj.sconv.static_weight"), dynw,
-                                            convhist[set] + 0, kb, S, NKV * DH);
+      k_dyn_sconv<<<grid1((size_t)S * NKV * DH), 256, 0, g_stream>>>(kb, w(pre + "self_attn.k_proj.sconv.static_weight"), dynw,
+                                            convhist[set] + 0, tmp_bf, S, NKV * DH);
+      k_sconv_hist<<<grid1(NKV * DH), 256, 0, g_stream>>>(kb, convhist[set] + 0, S, NKV * DH);
+      CUDA_CHECK(cudaMemcpyAsync(kb, tmp_bf, (size_t)S * NKV * DH * 2, cudaMemcpyDeviceToDevice, g_stream));
     if (profile) SYNC("kconv");
       gemm(w(pre + "self_attn.v_proj.sconv.weight_proj.weight"), xv, dw16, 32, S, H);
       k_cast<<<grid1((size_t)S * 32), 256, 0, g_stream>>>(dw16, dynw, (size_t)S * 32);
-      k_dyn_sconv<<<grid1(NKV * DH), 256, 0, g_stream>>>(vb, w(pre + "self_attn.v_proj.sconv.static_weight"), dynw,
-                                            convhist[set] + H * 3, vb, S, NKV * DH);
+      k_dyn_sconv<<<grid1((size_t)S * NKV * DH), 256, 0, g_stream>>>(vb, w(pre + "self_attn.v_proj.sconv.static_weight"), dynw,
+                                            convhist[set] + H * 3, tmp_bf, S, NKV * DH);
+      k_sconv_hist<<<grid1(NKV * DH), 256, 0, g_stream>>>(vb, convhist[set] + H * 3, S, NKV * DH);
+      CUDA_CHECK(cudaMemcpyAsync(vb, tmp_bf, (size_t)S * NKV * DH * 2, cudaMemcpyDeviceToDevice, g_stream));
     if (profile) SYNC("vconv");
     } else {
       // the conv gathers from neighbouring positions, so an in-place pass would race itself
