@@ -276,6 +276,8 @@ __global__ void k_attn_tiled(const bf16* q, const bf16* kc, const bf16* vc, cons
   (void)biasrow0;
 }
 
+#include "attn_mma.inc"
+
 __global__ void k_attn_dec(const bf16* q, const bf16* kc, const bf16* vc, const bf16* bias, const bf16* sink,
                            bf16* out, const int* qs, int window) {
   int i = qs[0];
