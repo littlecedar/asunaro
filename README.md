@@ -7,21 +7,23 @@ Apache-2.0. Asunaro is the sibling of Aneda, a DeepSeek engine fork; Asunaro sta
 empty tree, not from a fork.
 
 Status: a research spike. Nothing here is a product and there is no support commitment.
-Decode is above parity with the prebuilt SGLang engine on one GB10; prefill matches it at
-~1.1k prompt tokens and falls behind at longer prompts. Both numbers are measured in this
-repository, on this machine, and dated.
+Against the prebuilt SGLang engine on the same class of GB10, this tree is about 2.3x behind
+on single-stream decode and about 2.2x behind at 8k prefill; 1k prefill is within 15%. Both
+sides are measured, on this machine class, and dated.
 
-The tree is public. Prefill matches the prebuilt engine at short prompts and falls behind at
-long ones on the same box, and a repository that says so plainly is worth more than one that
-ships quietly and is measured later by someone else.
+The tree is public. SGLang is about 15% ahead at 1k prefill, 2.2x ahead at 8k, and 2.3x ahead
+on single-stream decode, on the same box, and a repository that says so plainly is worth more
+than one that ships quietly and is measured later by someone else.
 
 ## Why it exists
 
 The baseline this project was built against was a quoted 66 tokens per second single-stream
 for a prebuilt SGLang image on a GB10. **That figure did not reproduce.** Running the SGLang
-arm ourselves on this box, on this checkpoint, gives about 35 tokens per second single-stream
-(measured 2026-11-29, see below). The 66 is retired as a planning number; the measured
-same-box comparison replaces it.
+arm ourselves on this box, on this checkpoint, first gave about 35 tokens per second
+single-stream (2026-11-29) while the shared weight pool was under contention; that sample is
+retired with the 66. Re-measured quietly, with a flushed cache before every sample, the same
+engine reads 94 tokens per second (2026-11-29, see below). The measured same-box comparison
+replaces both.
 
 The hardware puts a ceiling above it. A GB10's LPDDR5X memory system sustains roughly
 273 GB/s. At 4-bit weights a token costs on the order of 1.7 to 2 GB of weight traffic, so a
@@ -120,33 +122,38 @@ never has to know how the checkpoint names its layers.
 
 ## Measured, 2026-11-29
 
-Both engines, one NVIDIA DGX Spark (GB10), one checkpoint (`thinkingmachines/Inkling-2-Mini`,
-NVFP4 experts with MXFP8 on the last four layers), weights on local disk, quiet node. Greedy
-sampling, temperature 0. Decode/harness: 1024 prompt tokens, 256 generated, single stream.
-Prefill: 1024 and 8192 prompt tokens, timed after a 64-token warm-up forward.
+Both engines, two NVIDIA DGX Sparks of the same model (GB10), one checkpoint
+(`thinkingmachines/Inkling-2-Mini`, NVFP4 experts with MXFP8 on the last four layers), weights on
+local disk, quiet nodes. Greedy sampling, temperature 0. Both measured 2026-11-29.
 
 Asunaro: this tree at commit below, decode-step CUDA graph on, prefill chunk 512 (the
-measured knee; see below).
-SGLang: `lmsysorg/sglang:inkling-2-mini`, `--tp 1 --context-length 8192`, measured the same day
-on the same node.
+measured knee; see below), timed by this tree's own benchmark run at 8k context, median of three.
+Decode: 1,024 prompt tokens, 256 generated, single stream. Prefill: 1,024 and 8,192 prompt
+tokens, timed after a 64-token warm-up forward.
+SGLang: `lmsysorg/sglang:inkling-2-mini`, `--tp 1 --context-length 8192`, driven through
+`/generate` on a quiet node of the same model, `/flush_cache` before every sample with
+`cached_tokens` 0; 1,006-token prompt and 256-token outputs for decode; engine
+`meta_info.prefill_latency` for prefill; seven runs per decode cell and three per prefill cell,
+medians.
 
-| | Asunaro | SGLang |
+| | Asunaro, own harness, 2026-11-29 | SGLang, `/generate` meta, 2026-11-29 |
 |---|---|---|
-| Prefill, 1k prompt | **2363 tok/s** (median of 3; 2353–2376) | 2,590 tok/s at 1,140 prompt tokens, engine-reported prefill latency |
-| Prefill, 8k prompt | **1649 tok/s** (median of 2; 1641–1656) | not measured at 8k; 3,402 tok/s at 5,279 tokens, engine-reported prefill latency |
-| Decode, single stream | **40.7 tok/s** | ~35 tok/s |
-| End-to-end 1k+256 | ~9 s excluding cold start, ~20 s cold | 7.3 s |
-| Concurrency 2 | not supported | 58.4 tok/s aggregate |
+| Prefill, 1k prompt | **2363 tok/s** (median of 3; 2353–2376) | **2,730 tok/s** at 1,006 prompt tokens (median of 3) |
+| Prefill, 8k prompt | **1649 tok/s** (median of 2; 1641–1656) | **3,597 tok/s** at 7,974 prompt tokens (median of 3) |
+| Decode, single stream | **40.7 tok/s** (median of 3) | **94 tok/s** (median of 7; 40–106 range from DSPARK acceptance) |
+| Aggregate decode, C2 / C5 / C10 | not supported | **139 / 224 / 317 tok/s** (medians of 7) |
 
 The 66 tok/s single-stream figure this project was planned around was quoted from a third
-party; running the SGLang arm ourselves on this box gives ~35, so that quote is retired.
-The SGLang prefill column is that engine's own reported prefill latency; the Asunaro column
-is wall clock around its chunk loop. Different harnesses, labelled rather than mixed.
+party and did not reproduce. The first same-box SGLang sample, ~35 tok/s, ran while the shared
+weight pool was under contention; it is retired with the 66. The 94 above is the quiet
+measurement.
 
-**Decode is above parity with the prebuilt engine. Prefill matches it at ~1.1k prompt tokens
-(2,363 against 2,590) and falls behind at longer prompts: the prebuilt engine reports 3,402
-tok/s at 5,279 tokens while this tree measures 1,649 at 8,192.** Both sides are measured here,
-on this machine, with the same checkpoint.
+**SGLang is about 2.3x ahead on single-stream decode (94 against 40.7 tok/s) and about 2.2x
+ahead on 8k prefill (3,597 against 1,649); 1k prefill is close, with SGLang about 15% ahead
+(2,730 against 2,363).** The engines do different work: SGLang decodes with tensor-core GEMM
+tiles from a captured graph over a large KV pool, while this tree decodes with GEMV-style
+kernels at batch one. Both sides are measured here, on this machine class, with the same
+checkpoint.
 
 ### Steering, measured 2026-11-29
 
@@ -309,6 +316,11 @@ the fixed prompt) and per-layer hidden-state cosine against the reference never 
 0.995 across 48 layer calls. The CUDA-graph decode path and the direct-launch path produce
 byte-identical 128-token continuations.
 
+## What is not measured
+
+- **Concurrency above one on Asunaro.** The engine has no batching, so every figure above is
+  batch one; the SGLang ladder (C2 139, C5 224, C10 317 tok/s aggregate) has no counterpart here.
+
 ## Reading the numbers
 
 Three labels, used everywhere in this repository and in anything that quotes it:
@@ -319,7 +331,8 @@ Three labels, used everywhere in this repository and in anything that quotes it:
   so a reader can disagree with the assumption rather than the result.
 
 The 80 to 135 tok/s decode ceiling is estimated. The table above is measured. The 66 tok/s
-baseline is withdrawn: it was quoted, and it does not reproduce.
+baseline is withdrawn: it was quoted, and it does not reproduce; the contended ~35 tok/s
+SGLang sample that first replaced it is withdrawn with it.
 
 ## Related work
 
@@ -328,7 +341,8 @@ References, not dependencies. Asunaro shares no code with any of them.
 - `thinkingmachines/Inkling-2-Mini`, the model itself, Apache-2.0.
 - The GGUF quantisations of the model, useful for checking numerics and for a second opinion
   on which weights tolerate four bits.
-- SGLang's prebuilt image, which produced the 66 tok/s baseline quoted above.
+- SGLang's prebuilt `lmsysorg/sglang:inkling-2-mini` image, measured here at 94 tok/s
+  single-stream and 3,597 tok/s prefill at 8k (2026-11-29).
 - The community ports of various engines to GB10, whose build notes are the practical record
   of what works on this chip.
 
