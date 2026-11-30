@@ -18,6 +18,7 @@
 #include <sstream>
 #include <algorithm>
 #include <chrono>
+#include <functional>
 #include <sys/mman.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -40,6 +41,11 @@ __device__ __constant__ float c_e2m1[16] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f,
                                             -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
 static bool is_full(int L) { return L == 5 || L == 11 || L == 17 || L == 23; }
 static int cache_set(int L, int pass) { return pass == 0 ? L : NLAYERS + (pass - 1) * NLOOP + (L - 6); }
+// execution step of a layer call, 0..47: prelude 0-5, core 6-17 x3, finale 18-23
+static int exec_step(int L, int pass) {
+  if (pass) return 6 + pass * NLOOP + (L - 6);
+  return L < 18 ? L : L + 24;
+}
 
 // ------------------------------------------------------------------ kernels
 __global__ void k_embed_norm(const int* ids, const bf16* emb, const bf16* w, bf16* out, int S) {
@@ -864,6 +870,21 @@ __global__ void k_final_add(bf16* hid, const float* res, const bf16* conv, int S
   if (i < (size_t)S * H) hid[i] = __float2bfloat16(res[i] + __bfloat162float(conv[i]));
 }
 
+// GLP projection on the post-layer residual: h <- h - alpha (h.d) d, one block per token.
+// Only launched when a direction is active for this execution step, so an unsteered run
+// touches nothing. d is fp32 [H]; hid is the same bf16 the next layer reads.
+__global__ void k_glp_project(bf16* hid, const float* d, float alpha, int S) {
+  int s = blockIdx.x, t = threadIdx.x;
+  __shared__ float sh[256];
+  bf16* row = hid + (size_t)s * H;
+  float acc = 0.f;
+  for (int i = t; i < H; i += blockDim.x) acc += __bfloat162float(row[i]) * d[i];
+  sh[t] = acc; __syncthreads();
+  for (int off = 128; off > 0; off >>= 1) { if (t < off) sh[t] += sh[t + off]; __syncthreads(); }
+  float c = alpha * sh[0];
+  for (int i = t; i < H; i += blockDim.x) row[i] = __float2bfloat16(__bfloat162float(row[i]) - c * d[i]);
+}
+
 // blocks[s][5][H] -> contiguous dst[s][cnt][H] starting at block b0
 // fused post-MoE tail: float->bf16 cast, 4-tap depthwise conv, and the residual add in one
 // sweep. Replaces k_cast + k_sconv + k_final_add, three launch boundaries on the same data.
@@ -1103,6 +1124,139 @@ static void* file_map(const char* path, size_t* size) {
   void* p = mmap(nullptr, *size, PROT_READ, MAP_PRIVATE, fd, 0);
   if (p == MAP_FAILED) { fprintf(stderr, "mmap failed\n"); exit(1); }
   return p;
+}
+
+// ------------------------------------------------------------------ GLP steering
+// GLP spec_version 1 (docs/spec/GLP.md): GGUF v3, F32 `direction.N` (N = execution step + 1),
+// project mode on the post-layer residual. Additive files, other hook points, spec_version > 1
+// and rank-k bases are refused rather than applied somewhere they were not calibrated for.
+struct Glp {
+  std::vector<float> dir;  // [48][H]; steps without a direction stay zero
+  bool have[48] = {}, on[48] = {};
+  float alpha = 0.f, alpha_default = 0.f;
+  int n_present = 0, n_active = 0;
+  std::string base_rev;
+};
+static Glp g_glp;
+static float* d_glp = nullptr;
+
+static bool load_glp(const char* path, Glp& g) {
+  FILE* f = fopen(path, "rb");
+  if (!f) { fprintf(stderr, "glp: cannot open %s\n", path); return false; }
+  fseek(f, 0, SEEK_END);
+  long sz = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  std::vector<char> buf((size_t)sz);
+  bool ok = fread(buf.data(), 1, buf.size(), f) == buf.size();
+  fclose(f);
+  if (!ok) { fprintf(stderr, "glp: short read %s\n", path); return false; }
+  const char* p = buf.data();
+  const char* end = p + buf.size();
+  auto take = [&](size_t n) {
+    if ((size_t)(end - p) < n) { fprintf(stderr, "glp: truncated %s\n", path); exit(1); }
+    const char* q = p; p += n; return q;
+  };
+  auto u32 = [&]() { uint32_t v; memcpy(&v, take(4), 4); return v; };
+  auto u64 = [&]() { uint64_t v; memcpy(&v, take(8), 8); return v; };
+  auto f32 = [&]() { float v; memcpy(&v, take(4), 4); return v; };
+  auto str = [&]() { uint64_t n = u64(); return std::string(take((size_t)n), (size_t)n); };
+
+  if (std::string(take(4), 4) != "GGUF") { fprintf(stderr, "glp: %s is not a GGUF file\n", path); return false; }
+  uint32_t ver = u32();
+  uint64_t nt = u64(), nkv = u64();
+  if (ver != 3) { fprintf(stderr, "glp: GGUF v%u, need v3\n", ver); return false; }
+
+  std::map<std::string, std::string> ks;
+  std::map<std::string, double> kn;
+  std::function<void(uint32_t)> skip;
+  skip = [&](uint32_t t) {
+    if (t == 8) { str(); return; }
+    if (t == 9) {
+      uint32_t at = u32();
+      uint64_t n = u64();
+      for (uint64_t i = 0; i < n; i++) skip(at);
+      return;
+    }
+    size_t n = t == 0 || t == 1 || t == 7 ? 1 : t == 2 || t == 3 ? 2 : t == 4 || t == 5 || t == 6 ? 4 : 8;
+    if (t > 12) { fprintf(stderr, "glp: bad GGUF value type %u\n", t); exit(1); }
+    take(n);
+  };
+  for (uint64_t i = 0; i < nkv; i++) {
+    std::string k = str();
+    uint32_t t = u32();
+    if (t == 8) ks[k] = str();
+    else if (t == 6) kn[k] = f32();
+    else if (t == 4) kn[k] = (double)u32();
+    else if (t == 10) kn[k] = (double)u64();
+    else skip(t);
+  }
+  struct Ten { std::string name; uint64_t off, dim0; uint32_t nd, dt; };
+  std::vector<Ten> tens;
+  for (uint64_t i = 0; i < nt; i++) {
+    Ten t{str(), 0, 0, 0, 0};
+    t.nd = u32();
+    for (uint32_t d = 0; d < t.nd; d++) {
+      uint64_t v = u64();
+      if (d == 0) t.dim0 = v;
+    }
+    t.dt = u32();
+    t.off = u64();
+    tens.push_back(t);
+  }
+  size_t data_off = ((size_t)(p - buf.data()) + 7) & ~(size_t)7;
+
+  auto mode = ks.find("glp.mode");
+  if (mode == ks.end()) {
+    fprintf(stderr, "glp: %s carries no glp.mode (additive control vector); refusing it\n", path);
+    return false;
+  }
+  if (mode->second != "project") {
+    fprintf(stderr, "glp: glp.mode '%s' is not implemented (only 'project')\n", mode->second.c_str());
+    return false;
+  }
+  if (!kn.count("glp.spec_version") || (int)kn["glp.spec_version"] != 1) {
+    fprintf(stderr, "glp: glp.spec_version %g is not implemented (only 1)\n", kn.count("glp.spec_version") ? kn["glp.spec_version"] : 0.0);
+    return false;
+  }
+  auto hook = ks.find("glp.hook_point");
+  if (hook == ks.end() || hook->second != "residual_stream_post_layer") {
+    fprintf(stderr, "glp: hook_point '%s' is not residual_stream_post_layer; refusing\n",
+            hook == ks.end() ? "(absent)" : hook->second.c_str());
+    return false;
+  }
+  int rank = kn.count("glp.rank") ? (int)kn["glp.rank"] : 1;
+  if (rank != 1) { fprintf(stderr, "glp: rank %d is not implemented (only 1)\n", rank); return false; }
+  if (!kn.count("glp.alpha_default")) { fprintf(stderr, "glp: no glp.alpha_default\n"); return false; }
+  g.alpha_default = (float)kn["glp.alpha_default"];
+  auto dat = ks.find("glp.derived_at");
+  if (dat != ks.end() && dat->second != hook->second)
+    fprintf(stderr, "glp: warning: derived_at %s != hook_point %s\n", dat->second.c_str(), hook->second.c_str());
+  auto bre = ks.find("glp.base_revision");
+  if (bre == ks.end()) bre = ks.find("general.base_model.0.version");
+  if (bre != ks.end()) g.base_rev = bre->second;
+
+  for (auto& t : tens) {
+    int n = 0;
+    char extra = 0;
+    if (sscanf(t.name.c_str(), "direction.%d%c", &n, &extra) != 1 || t.name != "direction." + std::to_string(n)) {
+      fprintf(stderr, "glp: unexpected tensor '%s' (rank-k bases are not implemented)\n", t.name.c_str());
+      return false;
+    }
+    if (n < 1 || n > 48) { fprintf(stderr, "glp: direction.%d out of range 1..48\n", n); return false; }
+    if (t.dt != 0 || t.nd != 1 || t.dim0 != H) {
+      fprintf(stderr, "glp: %s is dtype %u shape (%llu,), need F32 1-D (%d,)\n", t.name.c_str(), t.dt,
+              (unsigned long long)t.dim0, H);
+      return false;
+    }
+    if (data_off + t.off + (size_t)H * 4 > buf.size()) { fprintf(stderr, "glp: %s past end of file\n", t.name.c_str()); return false; }
+    memcpy(g.dir.data() + (size_t)(n - 1) * H, buf.data() + data_off + t.off, (size_t)H * 4);
+    if (!g.have[n - 1]) g.n_present++;
+    g.have[n - 1] = true;
+  }
+  if (!g.n_present) { fprintf(stderr, "glp: no direction tensors\n"); return false; }
+  fprintf(stderr, "glp: %s: project, residual_stream_post_layer, %d/48 directions, alpha_default %.3g, base %s\n",
+          path, g.n_present, g.alpha_default, g.base_rev.empty() ? "(unrecorded)" : g.base_rev.c_str());
+  return true;
 }
 
 void Engine::init(const char* model, const char* manifest_path) {
@@ -1667,6 +1821,11 @@ void Engine::forward(const int* host_ids, int S, int qstart, bool record) {
       k_tail_hist<<<grid1(H), 256, 0, g_stream>>>(moe_out, convhist[set] + 3 * H * 3, S, H);
     }
     for (int x_ = 0; x_ < extra_launches; x_++) k_noop<<<1, 32, 0, g_stream>>>();
+    {
+      int step = exec_step(L, pass);
+      if (g_glp.on[step])
+        k_glp_project<<<S, 256, 0, g_stream>>>(hid, d_glp + (size_t)step * H, g_glp.alpha, S);
+    }
     if (profile) SYNC("final_add");
     if (profile && getenv("ASUNARO_LAYER_TRACE")) {
       CUDA_CHECK(cudaDeviceSynchronize());
@@ -1731,6 +1890,8 @@ int main(int argc, char** argv) {
   int extra_launches = 0;
   int chunk_flag = 512;  // sweep knee at both 1k and 8k on this box
   bool warm_flag = true;
+  std::string glp_path, glp_layers;
+  float glp_alpha = -1.f;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     auto nx = [&]() { return std::string(argv[++i]); };
@@ -1748,12 +1909,16 @@ int main(int argc, char** argv) {
     else if (a == "--chunk") chunk_flag = std::atoi(nx().c_str());
     else if (a == "--warm") warm_flag = std::atoi(nx().c_str()) != 0;
     else if (a == "--dumponly") dump_only = true;
+    else if (a == "--glp") glp_path = nx();
+    else if (a == "--glp-alpha") glp_alpha = (float)atof(nx().c_str());
+    else if (a == "--glp-layers") glp_layers = nx();
     else if (a == "--headtest") headtest = nx();
     else if (a == "--logitsat") logitsat = std::atoi(nx().c_str());
     else if (a == "--logitsall") logitsall = true;
   }
   if (model.empty() || manifest.empty() || tokens_path.empty()) {
-    fprintf(stderr, "usage: asunaro --model F --manifest F --tokens F [--max-new N] [--expect F] [--dump F]\n");
+    fprintf(stderr, "usage: asunaro --model F --manifest F --tokens F [--max-new N] [--expect F] [--dump F]\n"
+                    "               [--glp FILE --glp-alpha A --glp-layers N|A-B[,..]]\n");
     return 1;
   }
   auto read_ints = [](const std::string& path) {
@@ -1775,6 +1940,39 @@ int main(int argc, char** argv) {
   e.xgemv = xg_flag;
   e.moe_persist = mp_flag;
   e.extra_launches = extra_launches;
+  if (!glp_path.empty()) {
+    g_glp.dir.assign((size_t)48 * H, 0.f);
+    if (!load_glp(glp_path.c_str(), g_glp)) return 1;
+    for (int s = 0; s < 48; s++) g_glp.on[s] = g_glp.have[s];
+    if (!glp_layers.empty()) {
+      for (int s = 0; s < 48; s++) g_glp.on[s] = false;
+      std::stringstream ls(glp_layers);
+      std::string item;
+      while (std::getline(ls, item, ',')) {
+        int a0 = 0, b0 = 0;
+        char extra = 0;
+        if (sscanf(item.c_str(), "%d-%d%c", &a0, &b0, &extra) == 2) {
+          if (a0 < 1 || b0 > 48 || a0 > b0) { fprintf(stderr, "glp: bad --glp-layers %s\n", item.c_str()); return 1; }
+          for (int n = a0; n <= b0; n++) g_glp.on[n - 1] = g_glp.have[n - 1];
+        } else if (sscanf(item.c_str(), "%d%c", &a0, &extra) == 1) {
+          if (a0 < 1 || a0 > 48) { fprintf(stderr, "glp: bad --glp-layers %s\n", item.c_str()); return 1; }
+          g_glp.on[a0 - 1] = g_glp.have[a0 - 1];
+        } else {
+          fprintf(stderr, "glp: bad --glp-layers %s\n", item.c_str());
+          return 1;
+        }
+      }
+    }
+    g_glp.n_active = 0;
+    for (int s = 0; s < 48; s++) g_glp.n_active += g_glp.on[s] ? 1 : 0;
+    g_glp.alpha = glp_alpha >= 0.f ? glp_alpha : g_glp.alpha_default;
+    if (!std::isfinite(g_glp.alpha) || g_glp.alpha < 0.f) { fprintf(stderr, "glp: bad alpha %g\n", g_glp.alpha); return 1; }
+    if (!g_glp.n_active) { fprintf(stderr, "glp: --glp-layers selected no direction the file carries\n"); return 1; }
+    CUDA_CHECK(cudaMalloc(&d_glp, (size_t)48 * H * 4));
+    CUDA_CHECK(cudaMemcpy(d_glp, g_glp.dir.data(), (size_t)48 * H * 4, cudaMemcpyHostToDevice));
+    fprintf(stderr, "glp: steering %d of 48 execution steps, alpha %.3g (%s)\n", g_glp.n_active, g_glp.alpha,
+            glp_alpha >= 0.f ? "override" : "file default");
+  }
   e.init(model.c_str(), manifest.c_str());
   if (!headtest.empty()) {
     std::vector<float> hf(H);

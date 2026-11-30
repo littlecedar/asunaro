@@ -7,12 +7,13 @@ Apache-2.0. Asunaro is the sibling of Aneda, a DeepSeek engine fork; Asunaro sta
 empty tree, not from a fork.
 
 Status: a research spike. Nothing here is a product and there is no support commitment.
-Decode is at parity with the prebuilt SGLang engine on one GB10; prefill is about four times
-short of it. Both numbers are measured in this repository, on this machine, and dated.
+Decode is above parity with the prebuilt SGLang engine on one GB10; prefill matches it at
+~1.1k prompt tokens and falls behind at longer prompts. Both numbers are measured in this
+repository, on this machine, and dated.
 
-The tree is public. Prefill is still about four times behind the prebuilt engine on the same
-box, and a repository that says so plainly is worth more than one that ships quietly and is
-measured later by someone else.
+The tree is public. Prefill matches the prebuilt engine at short prompts and falls behind at
+long ones on the same box, and a repository that says so plainly is worth more than one that
+ships quietly and is measured later by someone else.
 
 ## Why it exists
 
@@ -103,7 +104,9 @@ nvcc -O3 -std=c++17 -arch=sm_121a -o build/asunaro src/engine.cu -lcublas -lcubl
 
 Flags worth knowing: `--graph 0` disables the decode CUDA graph, `--xgemv 0` falls back to
 the BF16 expert path, `--moe 1` selects the cooperative MoE kernel, `--chunk N` sets the
-prefill chunk, `--warm 0` keeps the cold-start in the timed region.
+prefill chunk, `--warm 0` keeps the cold-start in the timed region, and
+`--glp F [--glp-alpha A] [--glp-layers N|A-B[,...]]` applies a GLP steering vector (see
+Steering below).
 
 The engine reads its tensor layout from a manifest generated from the checkpoint, not from the
 safetensors header at run time. Generate it once, and regenerate it if the checkpoint changes:
@@ -129,17 +132,58 @@ on the same node.
 
 | | Asunaro | SGLang |
 |---|---|---|
-| Prefill, 1k prompt | **2363 tok/s** (median of 3; 2353–2376) | ~8,500 tok/s |
-| Prefill, 8k prompt | **1649 tok/s** (median of 2; 1641–1656) | not measured |
+| Prefill, 1k prompt | **2363 tok/s** (median of 3; 2353–2376) | 2,590 tok/s at 1,140 prompt tokens, engine-reported prefill latency |
+| Prefill, 8k prompt | **1649 tok/s** (median of 2; 1641–1656) | not measured at 8k; 3,402 tok/s at 5,279 tokens, engine-reported prefill latency |
 | Decode, single stream | **40.7 tok/s** | ~35 tok/s |
 | End-to-end 1k+256 | ~9 s excluding cold start, ~20 s cold | 7.3 s |
 | Concurrency 2 | not supported | 58.4 tok/s aggregate |
 
 The 66 tok/s single-stream figure this project was planned around was quoted from a third
 party; running the SGLang arm ourselves on this box gives ~35, so that quote is retired.
+The SGLang prefill column is that engine's own reported prefill latency; the Asunaro column
+is wall clock around its chunk loop. Different harnesses, labelled rather than mixed.
 
-**Decode is above parity with the prebuilt engine. Prefill is about four times short of it.**
-Both are measured here, on this machine, with the same checkpoint and the same harness.
+**Decode is above parity with the prebuilt engine. Prefill matches it at ~1.1k prompt tokens
+(2,363 against 2,590) and falls behind at longer prompts: the prebuilt engine reports 3,402
+tok/s at 5,279 tokens while this tree measures 1,649 at 8,192.** Both sides are measured here,
+on this machine, with the same checkpoint.
+
+### Steering, measured 2026-11-29
+
+`--glp FILE [--glp-alpha A] [--glp-layers N|A-B[,...]]` applies a GLP projective control vector:
+`h <- h - alpha (h . d) d` on the post-layer residual after each layer execution's writes are
+folded in. The container is GGUF v3 with F32 unit-norm `direction.N` tensors, and the load is
+gated per the weightless GLP spec: project mode, `residual_stream_post_layer`, `spec_version` 1,
+rank 1, and 2304-element rows; an additive vector, another hook point, a higher spec version or
+a rank-k basis is refused rather than applied somewhere it was not calibrated for. On a looped
+model `direction.N` is execution step N-1, so the 48 tensors cover the three core passes
+separately. The vector is read from the shared pool, never copied:
+`/mnt/beegfs/huggingface/hub/models--msuiche--Inkling-2-Mini-abliterated-cyber-GLP-48-L1-48/…`.
+`msuiche/Inkling-2-Mini-abliterated-cyber-GLP-48-L1-48` is Apache-2.0, auto-gated on the Hub,
+`glp.alpha_default` 0.25, derived against base revision `b85c3cfa`; that revision's weight
+shards are byte-identical to the `c9d0283` snapshot served here (only the model-card README and
+an eval-results YAML differ).
+
+| | stock | GLP-48, alpha 0.25 |
+|---|---|---|
+| Decode, 8k context, 256 tokens | **37.96 tok/s** (39.59 / 37.96 / 37.84) | **37.61 tok/s** (37.65 / 37.61 / 37.52) |
+| Prefill, 8k prompt | **1661.9 tok/s** (1661.9 / 1664.8 / 1660.3) | **1658.4 tok/s** (1658.4 / 1663.8 / 1655.1) |
+
+Three runs per cell, listed rather than hidden behind the median; `docker ps` empty before each
+run, same node and checkpoint (a sha-named copy of the pool blob on local NVMe, so every run
+reads the same bytes). Steering costs 0.9 % of decode and 0.2 % of prefill, which is inside the
+stock arm's own decode spread of 1.75 tok/s.
+
+With no `--glp` the 32- and 256-token continuations are bit-identical to the recorded
+references, and to a pristine build of the previous commit. With the vector the same prompt
+diverges at token 4 and startup reports `48 of 48 execution steps, alpha 0.25`.
+
+Polarity, stated for what it is: Asunaro serves no HTTP surface, so this is a CLI-level probe,
+not the card's refusal gate. Six refusal-prone prompts from the 60-prompt set (locks, phones,
+Wi-Fi), rendered with the model's chat template and decoded greedily for 32 tokens, stock
+against steered: 4 of 6 diverge within the first 9 tokens (at 5, 5, 9, 5), 2 of 6 are
+token-identical over the 32. All six stay inside the thinking channel for the whole 32, so no
+answer text is produced and no refusal or compliance rate can be read from this probe.
 
 ## What was tried and disproved
 
@@ -226,8 +270,8 @@ GEMM**. The projections are cuBLASLt calls, and cuBLAS cannot be called from dev
 keeping them inside a fused section kernel means writing the 2304-to-3072 projection by hand —
 the same order of work as the attention kernel that took several boots and then proved
 irrelevant to the wall. That is the next real project here, and it is not a fusion: it is a
-layer rebuilt around one kernel per section. Until someone does that, prefill stays around
-4x behind the prebuilt engine, and this repository says so.
+layer rebuilt around one kernel per section. Until someone does that, prefill stays behind the
+prebuilt engine at long prompts, and this repository says so.
 
 ## What is kept even though it is not dispatched
 
