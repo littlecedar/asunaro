@@ -4,13 +4,15 @@ Date: 2026-11-29. Engine: this tree at `102ad19`, measured through the build
 already present on the shared node, `/work/build/asunaro` (sha256
 `356b0d4f...e0883`, 2026-11-29 21:08:42 -0500). That build is the "current
 build" of this note; it is not rebuilt from `102ad19` during these runs.
-Hardware: `spark-383f` for the chunk sweep (GB10, sm_121a, CUDA 13.0 in the
-`asubuild` container) and `spark-41e1` for the synthetic chain (same GB10
-generation, CUDA 13.0, idle). Model: `thinkingmachines/Inkling-2-Mini`,
-26.4B parameters, NVFP4 experts, MXFP8 on the last four layers. Baseline on the
-same class of node, same checkpoint: SGLang's prebuilt `inkling-2-mini` image at
-2,730 tok/s on a 1.006k prompt against Asunaro's 2,363, and 3,597 against 1,649
-at 8k (`README.md`, measured 2026-11-29).
+Hardware: `node-a` for the chunk sweep (GB10, sm_121a, CUDA 13.0 in the
+`asubuild` container) and `node-b` for the synthetic chain (same GB10
+generation, CUDA 13.0, idle). Node identities are deliberately omitted from this
+public document; the experiments ran on GB10 nodes of the same class, and the
+container and build path are the reproducible parts. Model:
+`thinkingmachines/Inkling-2-Mini`, 26.4B parameters, NVFP4 experts, MXFP8 on the
+last four layers. Baseline on the same class of node, same checkpoint: SGLang's
+prebuilt `inkling-2-mini` image at 2,730 tok/s on a 1.006k prompt against
+Asunaro's 2,363, and 3,597 against 1,649 at 8k (`README.md`, measured 2026-11-29).
 
 The question this file answers: where the remaining 15% at 1k prefill comes from,
 and what published work says about closing a gap that widens to 2.2x at 8k.
@@ -56,7 +58,7 @@ the engine's per-layer-call boundary. A `fused` control runs the same total work
 in one launch. Each point is the median of 200 repetitions after 10 warm-up
 repetitions.
 
-Measured on `spark-41e1` (`/tmp/drain_chain`, GB10, CUDA 13.0):
+Measured on `node-b` (`/tmp/drain_chain`, GB10, CUDA 13.0):
 
 | mode | N | total us | us per kernel |
 |---|---|---|---|
@@ -81,7 +83,7 @@ spends 98.6% of its time on boundaries, not work.
 
 The 2.05 us is the same per-launch number Hazy measured on an H100 (2.1 us on a
 stream, 1.3 us with CUDA graphs), so this is a property of the launch/completion
-path, not of this program. A second GB10 (`spark-d325`) reproduced it on the same
+path, not of this program. A second GB10 (`node-c`) reproduced it on the same
 day: 2.01 to 2.04 us per kernel in `gpu` mode, 5.31 to 5.33 us in `host` mode,
 and 2.88 us for the fused 96-link control.
 
@@ -110,7 +112,7 @@ A profiling patch (`tools/engine_gap.patch`, not part of the engine proper) inse
 and cooperative launch in the layer body and the two message-gate helpers, and
 prints the gaps between consecutive stamps aggregated by the stamp that ends the
 gap. Run: 1k prompt, `--ctx 8192 --max-new 1 --chunk 512 --profile`, on
-`spark-d325`; prefill 2406.8 tok/s, continuation `0` (matches the normal build).
+`node-c`; prefill 2406.8 tok/s, continuation `0` (matches the normal build).
 Total host-gap time 425.4 ms over 8,681 stamps, against a 425 ms prefill wall.
 
 Top five gaps by total time (tag = the stamp ending the gap; the code is the call
