@@ -55,6 +55,21 @@ __global__ void k_embed_norm(const int* ids, const bf16* emb, const bf16* w, bf1
     out[(size_t)s * H + i] = __float2bfloat16(__bfloat162float(e[i]) * rstd * __bfloat162float(w[i]));
 }
 
+__global__ void k_norm_cast(const float* x, const bf16* w, bf16* y, float* yf, int n) {
+  int r = blockIdx.x, t = threadIdx.x;
+  extern __shared__ float sh[];
+  const float* p = x + (size_t)r * n;
+  float acc = 0.f;
+  for (int i = t; i < n; i += blockDim.x) acc += p[i] * p[i];
+  sh[t] = acc; __syncthreads();
+  for (int off = blockDim.x / 2; off > 0; off >>= 1) { if (t < off) sh[t] += sh[t + off]; __syncthreads(); }
+  float rstd = rsqrtf(sh[0] / n + EPS);
+  for (int i = t; i < n; i += blockDim.x) {
+    float v = p[i] * rstd * __bfloat162float(w[i]);
+    y[(size_t)r * n + i] = __float2bfloat16(v);
+    yf[(size_t)r * n + i] = __bfloat162float(__float2bfloat16(v));
+  }
+}
 __global__ void k_rmsnorm(const float* x, const bf16* w, bf16* y, int n) {
   int r = blockIdx.x, t = threadIdx.x;
   extern __shared__ float sh[];
@@ -1545,11 +1560,10 @@ void Engine::forward(const int* host_ids, int S, int qstart, bool record) {
     attn_res(wf(pre + "mlp_input.query"), cat, h1, nb + 1, 1);
     if (has_msg) msg_gate(pre + "mlp_message_gate.", h1, msg + 3 * N, h1);
     if (L == 0) dump_row("07_mlpinput", h1 + (size_t)(S - 1) * H, 1);
-    k_rmsnorm<<<S, 256, 256 * 4, g_stream>>>(h1, w(pre + "post_attention_layernorm.weight"), normed, H);
+    k_norm_cast<<<S, 256, 256 * 4, g_stream>>>(h1, w(pre + "post_attention_layernorm.weight"), normed, tmpA, H);
     if (L == 0) dump_row("08_postnorm", normed + (size_t)(S - 1) * H, 0);
     // ---- MoE
     if (profile) SYNC("pre-router");
-    k_cast<<<grid1(N), 256, 0, g_stream>>>(normed, tmpA, N);
     gemm_f32(wf(pre + "mlp.gate.weight"), tmpA, rlogits, NEXP, S, H);
     k_router_topk<<<S, 1, 0, g_stream>>>(rlogits, wf(pre + "mlp.gate.e_score_correction_bias"), idx, wsel, S);
     if (profile) SYNC("router");
