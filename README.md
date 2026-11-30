@@ -217,6 +217,13 @@ device histogram, each weight row resident across its expert's bucket — is cor
 5.196 s, interleaved medians. Removing the host round trip and 256 launches per layer buys
 nothing measurable.
 
+**Retry, 2026-11-29: removing the expert handoff does not help either.** The per-layer
+pageable D2H handoff blocks the host for 3.99 ms of a 4.84 ms call, 90% of all host-gap
+time, but removing it with the only device path in the tree, the per-pair `--moe 1` kernel,
+makes 1k prefill 18.4× slower (0.444 s → 8.157 s) and 8k 15.1× slower (5.053 s → 76.163 s).
+The handoff is a wait for GPU work; that kernel is the wrong one. The next real project is a
+bucket-grouped prefill expert kernel plus fused projections, sized in `docs/research.md`.
+
 Why the fourth result matters: at a 512-token chunk the layer costs about 4.8 ms while every
 instrumented stage sums to about 2 ms, spread over roughly 48 kernel launches. The prefill
 gap is not one hot kernel. It is the per-layer structure — many small launches and serialised

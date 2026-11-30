@@ -1,0 +1,399 @@
+--- /tmp/engine_orig.cu	2026-11-29 22:03:27.928779945 -0500
++++ engine_gap_dev.cu	2026-11-29 22:04:54.110337874 -0500
+@@ -22,6 +22,19 @@
+ #include <fcntl.h>
+ #include <unistd.h>
+ 
++
++// ---- host-gap instrumentation: stamps between launches, printed with --profile
++struct HGap { const char* tag; double ms; };
++static std::vector<HGap> g_hg;
++static std::chrono::steady_clock::time_point g_ht;
++static bool g_ht_on = false;
++static void HM(const char* tag) {
++  auto now = std::chrono::steady_clock::now();
++  if (!g_ht_on) { g_ht = now; g_ht_on = true; return; }
++  g_hg.push_back({tag, std::chrono::duration<double, std::milli>(now - g_ht).count()});
++  g_ht = now;
++}
++
+ #define CUDA_CHECK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
+   fprintf(stderr, "CUDA error %s at %s:%d: %s\n", cudaGetErrorName(e_), __FILE__, __LINE__, cudaGetErrorString(e_)); exit(1);} } while (0)
+ #define CUBLAS_CHECK(x) do { cublasStatus_t s_ = (x); if (s_ != CUBLAS_STATUS_SUCCESS) { \
+@@ -1433,36 +1446,52 @@
+     fclose(f);
+   };
+   auto attn_res = [&](const float* q, const float* states, float* out, int n, int Q) {
++    HM("1437:k_urms_f32");
+     k_urms_f32<<<S * n, 256, 256 * 4, g_stream>>>(states, catn, H);
++    HM("1438:gemm_f32");
+     gemm_f32(const_cast<float*>(q), catn, arlogits, Q, S * n, H);
++    HM("1439:k_attn_res_apply");
+     k_attn_res_apply<<<S, 256, (size_t)(Q + 1) * n * 4, g_stream>>>(arlogits, catn, out, n, Q);
+   };
+   auto msg_gate = [&](const std::string& pre, const float* hsrc, const float* m, float* out) {
++    HM("1442:k_urms_f32");
+     k_urms_f32<<<S, 256, 256 * 4, g_stream>>>(hsrc, sg1, H);
++    HM("1443:k_urms_f32");
+     k_urms_f32<<<S, 256, 256 * 4, g_stream>>>(m, sg2, H);
++    HM("1444:k_concat_bf16");
+     k_concat_bf16<<<grid1(2 * N), 256, 0, g_stream>>>(sg1, sg2, msgb16, S);
++    HM("1445:gemm");
+     gemm(w(pre + "down_proj.weight"), msgb16, dw16, 64, S, 2 * H);
++    HM("1446:k_cast");
+     k_cast<<<grid1((size_t)S * 64), 256, 0, g_stream>>>(dw16, gbuf, (size_t)S * 64);
++    HM("1447:gemm_f32");
+     gemm_f32(wf(pre + "forget_gate_proj.weight"), gbuf, sg1, H, S, 64);
++    HM("1448:gemm_f32");
+     gemm_f32(wf(pre + "message_gate_proj.weight"), gbuf, sg2, H, S, 64);
++    HM("1449:k_tanh");
+     k_tanh<<<grid1(N), 256, 0, g_stream>>>(sg1, N);
++    HM("1450:k_tanh");
+     k_tanh<<<grid1(N), 256, 0, g_stream>>>(sg2, N);
++    HM("1451:k_msg_combine");
+     k_msg_combine<<<grid1(N), 256, 0, g_stream>>>(out, sg1, sg2, hsrc, m, N);
+   };
+ 
+   const float* mq_all = wf("model.llm.message_input.query");
+ 
+   auto layer = [&](int L, int pass, bool has_msg, int li, const bf16* msg_blocks, int msg_nb, const float* msg_x) {
++    HM("layer_start");
+     std::string pre = "model.layers." + std::to_string(L) + ".";
+     bool full = is_full(L);
+     int set = cache_set(L, pass);
+     const float *qh, *kh, *vh;
+     if (L == 0) {
++      HM("1462:k_cast");
+       k_cast<<<grid1(N), 256, 0, g_stream>>>(hid, h1, N);
+       qh = kh = vh = h1;
+       if (L == 0) dump_row("00_input", hid + (size_t)(S - 1) * H, 0);
+     } else {
+       int n = nb + 1;
++      HM("1467:k_build_states_b");
+       k_build_states_b<<<grid1((size_t)S * n * H), 256, 0, g_stream>>>(blocks, 0, hid, cat, S, nb, n);
+       if (full) {
+         attn_res(wf(pre + "attention_input.query"), cat, h3, n, 3);
+@@ -1474,6 +1503,7 @@
+       }
+     }
+     if (has_msg) {
++      HM("1478:k_build_states_f");
+       k_build_states_f<<<grid1((size_t)S * (msg_nb + 1) * H), 256, 0, g_stream>>>(msg_blocks, 0, msg_x, cat, S, msg_nb,
+                                                                     msg_nb + 1);
+       attn_res(mq_all + (size_t)li * 4 * H, cat, msg, msg_nb + 1, 4);
+@@ -1490,10 +1520,14 @@
+       }
+     }
+     if (full) {
++      HM("1494:k_rmsnorm");
+       k_rmsnorm<<<S, 256, 256 * 4, g_stream>>>(qh, w(pre + "q_input_layernorm.weight"), n3, H);
++      HM("1495:k_rmsnorm");
+       k_rmsnorm<<<S, 256, 256 * 4, g_stream>>>(kh, w(pre + "k_input_layernorm.weight"), n3 + N, H);
++      HM("1496:k_rmsnorm");
+       k_rmsnorm<<<S, 256, 256 * 4, g_stream>>>(vh, w(pre + "v_input_layernorm.weight"), n3 + 2 * N, H);
+     } else {
++      HM("1498:k_rmsnorm");
+       k_rmsnorm<<<S, 256, 256 * 4, g_stream>>>(qh, w(pre + "input_layernorm.weight"), n3, H);
+     }
+     if (L == 0) dump_row("01_normed", n3 + (size_t)(S - 1) * H, 0);
+@@ -1501,49 +1535,71 @@
+     bf16* xk = full ? n3 + N : n3;
+     bf16* xv = full ? n3 + 2 * N : n3;
+ 
++    HM("1505:gemm");
+     gemm(w(pre + "self_attn.q_proj.linear.weight"), xq, qb, NH * DH, S, H);
+     if (profile) SYNC("qgemm");
++    HM("1507:k_q_norm");
+     k_q_norm<<<dim3(S, NH), 128, 128 * 4, g_stream>>>(qb, w(pre + "self_attn.q_proj.norm.scale"), pos, full);
+     if (profile) SYNC("qnorm");
++    HM("1509:gemm");
+     gemm(w(pre + "self_attn.k_proj.linear.weight"), xk, kb, NKV * DH, S, H);
+     if (profile) SYNC("kgemm");
++    HM("1511:gemm");
+     gemm(w(pre + "self_attn.v_proj.linear.weight"), xv, vb, NKV * DH, S, H);
+     if (profile) SYNC("vgemm");
+     if (full) {
++      HM("1514:gemm");
+       gemm(w(pre + "self_attn.k_proj.sconv.weight_proj.weight"), xk, dw16, 32, S, H);
++      HM("1515:k_cast");
+       k_cast<<<grid1((size_t)S * 32), 256, 0, g_stream>>>(dw16, dynw, (size_t)S * 32);
++      HM("1516:k_dyn_sconv");
+       k_dyn_sconv<<<grid1((size_t)S * NKV * DH), 256, 0, g_stream>>>(kb, w(pre + "self_attn.k_proj.sconv.static_weight"), dynw,
+                                             convhist[set] + 0, tmp_bf, S, NKV * DH);
++      HM("1518:k_sconv_hist");
+       k_sconv_hist<<<grid1(NKV * DH), 256, 0, g_stream>>>(kb, convhist[set] + 0, S, NKV * DH);
++      HM("1519:memcpy");
+       CUDA_CHECK(cudaMemcpyAsync(kb, tmp_bf, (size_t)S * NKV * DH * 2, cudaMemcpyDeviceToDevice, g_stream));
+     if (profile) SYNC("kconv");
++      HM("1521:gemm");
+       gemm(w(pre + "self_attn.v_proj.sconv.weight_proj.weight"), xv, dw16, 32, S, H);
++      HM("1522:k_cast");
+       k_cast<<<grid1((size_t)S * 32), 256, 0, g_stream>>>(dw16, dynw, (size_t)S * 32);
++      HM("1523:k_dyn_sconv");
+       k_dyn_sconv<<<grid1((size_t)S * NKV * DH), 256, 0, g_stream>>>(vb, w(pre + "self_attn.v_proj.sconv.static_weight"), dynw,
+                                             convhist[set] + H * 3, tmp_bf, S, NKV * DH);
++      HM("1525:k_sconv_hist");
+       k_sconv_hist<<<grid1(NKV * DH), 256, 0, g_stream>>>(vb, convhist[set] + H * 3, S, NKV * DH);
++      HM("1526:memcpy");
+       CUDA_CHECK(cudaMemcpyAsync(vb, tmp_bf, (size_t)S * NKV * DH * 2, cudaMemcpyDeviceToDevice, g_stream));
+     if (profile) SYNC("vconv");
+     } else {
+       // both convs and both histories in two launches; the gather reads the pre-conv inputs
++      HM("1530:k_kv_conv");
+       k_kv_conv<<<grid1((size_t)2 * S * NKV * DH), 256, 0, g_stream>>>(
+           kb, w(pre + "self_attn.k_proj.sconv.conv1d.weight"), vb, w(pre + "self_attn.v_proj.sconv.conv1d.weight"),
+           convhist[set] + 0, convhist[set] + H * 3, tmp_bf, att, S, NKV * DH);
++      HM("1533:k_kv_hist");
+       k_kv_hist<<<grid1(2 * NKV * DH), 256, 0, g_stream>>>(kb, vb, convhist[set] + 0, convhist[set] + H * 3, S, NKV * DH);
++      HM("1534:memcpy");
+       CUDA_CHECK(cudaMemcpyAsync(kb, tmp_bf, (size_t)S * NKV * DH * 2, cudaMemcpyDeviceToDevice, g_stream));
++      HM("1535:memcpy");
+       CUDA_CHECK(cudaMemcpyAsync(vb, att, (size_t)S * NKV * DH * 2, cudaMemcpyDeviceToDevice, g_stream));
+     }
+     if (L == 5) dump_row("L5_q", qb + (size_t)(S - 1) * NH * DH, 0, NH * DH);
++    HM("1538:k_kv_norm");
+     k_kv_norm<<<dim3(S, NKV), 128, 128 * 4, g_stream>>>(kb, 1);
+     if (profile) SYNC("kvn");
++    HM("1540:k_kv_norm");
+     k_kv_norm<<<dim3(S, NKV), 128, 128 * 4, g_stream>>>(vb, 0);
+     if (L == 5) {
+       dump_row("L5_k", kb + (size_t)(S - 1) * NKV * DH, 0, NKV * DH);
+       dump_row("L5_v", vb + (size_t)(S - 1) * NKV * DH, 0, NKV * DH);
+     }
+ 
++    HM("1546:gemm");
+     gemm(w(pre + "self_attn.relative_position_bias.linear.weight"), xq, rsbf, NH * DREL, S, H);
+     if (profile) SYNC("rel");
++    HM("1548:k_rel_prep");
+     k_rel_prep<<<dim3(S, NH), 16, 0, g_stream>>>(rsbf, w(pre + "self_attn.relative_position_bias.norm.scale"), pos, full);
+     {
+       float one = 1.f, zero = 0.f;
+@@ -1553,57 +1609,76 @@
+       CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&Ad, CUDA_R_16BF, RELX, DREL, RELX));
+       CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&Bd, CUDA_R_16BF, DREL, S * NH, DREL));
+       CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&Cd, CUDA_R_16BF, RELX, S * NH, RELX));
++      HM("1557:cublasLtMatmul");
+       CUBLAS_CHECK(cublasLtMatmul(lt, op, &one, w(pre + "self_attn.relative_position_bias.proj"), Ad,
+                                   rsbf, Bd, &zero, bias_bf, Cd, bias_bf, Cd, nullptr, nullptr, 0, g_stream));
+       cublasLtMatrixLayoutDestroy(Ad); cublasLtMatrixLayoutDestroy(Bd); cublasLtMatrixLayoutDestroy(Cd);
+       cublasLtMatmulDescDestroy(op);
+     }
++    HM("1562:gemm");
+     gemm(w(pre + "self_attn.sink_proj.weight"), xq, sinkb, NH, S, H);
+     if (L == 0) { dump_row("11_sink", sinkb + (size_t)(S - 1) * NH, 0, NH); dump_row("10_bias", bias_bf + (size_t)((S - 1) * NH) * RELX, 0, RELX); dump_row("02_q", qb + (size_t)(S - 1) * NH * DH, 0, NH * DH); dump_row("03_k", kb + (size_t)(S - 1) * NKV * DH, 0, NKV * DH); dump_row("03_v", vb + (size_t)(S - 1) * NKV * DH, 0, NKV * DH); }
+     if (profile) SYNC("sink");
++    HM("1565:k_cache_write");
+     k_cache_write<<<grid1((size_t)S * NKV * DH), 256, 0, g_stream>>>(kcache[set], kb, qs_dev, S, NKV * DH);
++    HM("1566:k_cache_write");
+     k_cache_write<<<grid1((size_t)S * NKV * DH), 256, 0, g_stream>>>(vcache[set], vb, qs_dev, S, NKV * DH);
+     if (profile) SYNC("pre-attn");
+-    if (S == 1)
++    HM("attn_launch");
++    if (S == 1) {
+       k_attn_dec<<<NH, 1024, 0, g_stream>>>(qb, kcache[set], vcache[set], bias_bf, sinkb, att, qs_dev, full ? 0 : SWA);
+-    else if (S >= 64)
++    } else if (S >= 64) {
+       k_attn_tiled<<<dim3((S + 63) / 64, NH), 256, 0, g_stream>>>(qb, kcache[set], vcache[set], bias_bf, sinkb, att, S,
+                                                   qs_dev, full ? 0 : SWA);
+-    else
++    } else {
+       k_attn<<<dim3((S + 7) / 8, NH), 256, 0, g_stream>>>(qb, kcache[set], vcache[set], bias_bf, sinkb, att, S, qs_dev,
+                                              full ? 0 : SWA);
++    }
+     if (profile) SYNC("attn");
++    HM("1577:gemm");
+     gemm(w(pre + "self_attn.o_proj.gate_proj.weight"), xq, gateb, NH * DH, S, H);
+     if (L == 0) dump_row("04_att", att + (size_t)(S - 1) * NH * DH, 0, NH * DH);
+     if (L == 0) dump_row("12_gate", gateb + (size_t)(S - 1) * NH * DH, 0, NH * DH);
++    HM("1580:k_gate_mul");
+     k_gate_mul<<<grid1((size_t)S * NH * DH), 256, 0, g_stream>>>(att, gateb, (size_t)S * NH * DH);
++    HM("1581:gemm");
+     gemm(w(pre + "self_attn.o_proj.linear.weight"), att, projb, H, S, NH * DH);
+     if (L == 5) dump_row("L5_att", projb + (size_t)(S - 1) * H, 0);
+     if (L == 0) dump_row("05_oproj", projb + (size_t)(S - 1) * H, 0);
++    HM("1584:k_sconv");
+     k_sconv<<<grid1((size_t)S * H), 256, 0, g_stream>>>(projb, w(pre + "post_attention_convolution.conv1d.weight"),
+                                convhist[set] + 2 * H * 3, tmp_bf, S, H);
++    HM("1586:k_sconv_hist");
+     k_sconv_hist<<<grid1(H), 256, 0, g_stream>>>(projb, convhist[set] + 2 * H * 3, S, H);
+     if (L % 6 == 0) {
++      HM("1588:k_block_append");
+       k_block_append<<<grid1(N), 256, 0, g_stream>>>(blocks, hid, nb, S);
+       nb++;
++      HM("1590:k_resid_conv");
+       k_resid_conv<<<grid1(N), 256, 0, g_stream>>>(res, tmp_bf, S);
+     } else {
++      HM("1592:k_resid_block");
+       k_resid_block<<<grid1(N), 256, 0, g_stream>>>(res, hid, tmp_bf, S);
+     }
+     if (L == 0) dump_row("06_attnconv", tmp_bf + (size_t)(S - 1) * H, 0);
++    HM("1595:k_build_states_f");
+     k_build_states_f<<<grid1((size_t)S * (nb + 1) * H), 256, 0, g_stream>>>(blocks, 0, res, cat, S, nb, nb + 1);
+     if (profile) SYNC("pre-mlp_input");
+     attn_res(wf(pre + "mlp_input.query"), cat, h1, nb + 1, 1);
+     if (has_msg) msg_gate(pre + "mlp_message_gate.", h1, msg + 3 * N, h1);
+     if (L == 0) dump_row("07_mlpinput", h1 + (size_t)(S - 1) * H, 1);
++    HM("1600:k_norm_cast");
+     k_norm_cast<<<S, 256, 256 * 4, g_stream>>>(h1, w(pre + "post_attention_layernorm.weight"), normed, tmpA, H);
+     if (L == 0) dump_row("08_postnorm", normed + (size_t)(S - 1) * H, 0);
+     // ---- MoE
+     if (profile) SYNC("pre-router");
++    HM("1604:gemm_f32");
+     gemm_f32(wf(pre + "mlp.gate.weight"), tmpA, rlogits, NEXP, S, H);
++    HM("1605:k_router_topk");
+     k_router_topk<<<S, 1, 0, g_stream>>>(rlogits, wf(pre + "mlp.gate.e_score_correction_bias"), idx, wsel, S);
+     if (profile) SYNC("router");
+     if (L == 0 && record) {
++      HM("1608:sync");
+       CUDA_CHECK(cudaStreamSynchronize(g_stream));
+       std::vector<int> hi(TOPK);
+       std::vector<float> hw(TOPK);
+@@ -1616,7 +1691,7 @@
+       fwrite(hw.data(), 4, TOPK, fr);
+       fclose(fr);
+     }
+-    if (xgemv && S <= 8 && moe_persist) {
++    if (moe_persist) {  // probe: device-routed MoE for any S; --moe 1 selects it
+       const Expert& xe = mf.experts[mf.expert_ix[L][0]];
+       const Expert& ye = mf.experts[mf.expert_ix[L][1]];
+       static int nblk = 0;
+@@ -1640,6 +1715,7 @@
+                       (void*)&w2, (void*)&s2, (void*)&a2, (void*)&d2,
+                       (void*)&normed, (void*)&idx, (void*)&wsel,
+                       (void*)&gug, (void*)&actg, (void*)&yg, (void*)&moe_out, (void*)&S, (void*)&fmt};
++      HM("1644:coop");
+       CUDA_CHECK(cudaLaunchCooperativeKernel((const void*)k_moe_persist, dim3(nblk), dim3(256), args, 0, g_stream));
+       if (profile) SYNC("moe");
+     } else if (xgemv && S <= 8) {
+@@ -1647,61 +1723,91 @@
+       const Expert& xe = mf.experts[mf.expert_ix[L][0]];
+       const Expert& ye = mf.experts[mf.expert_ix[L][1]];
+       if (exp_fmt[L][0] == 0) {
++        HM("1651:k_exp_gemv_q");
+         k_exp_gemv_q<<<dim3(2 * INTER / 8, P), 256, 0, g_stream>>>(
+             base_ + xe.off_w, base_ + xe.off_s, (const float*)(base_ + xe.off_a), (const float*)(base_ + xe.off_d),
+             normed, idx, gug, 2 * INTER, H, INTER, 0);
+         if (profile) SYNC("moe_up");
++        HM("1655:k_swiglu");
+         k_swiglu<<<grid1((size_t)P * INTER), 256, 0, g_stream>>>(gug, actg, P);
+         if (profile) SYNC("moe_sw");
++        HM("1657:k_exp_gemv_q");
+         k_exp_gemv_q<<<dim3(H / 8, P), 256, 0, g_stream>>>(
+             base_ + ye.off_w, base_ + ye.off_s, (const float*)(base_ + ye.off_a), (const float*)(base_ + ye.off_d),
+             actg, idx, yg, H, INTER, 0, 1);
+         if (profile) SYNC("moe_dn");
+       } else {
++        HM("1662:k_exp_gemv_mx");
+         k_exp_gemv_mx<<<dim3(2 * INTER / 8, P), 256, 0, g_stream>>>(
+             base_ + xe.off_w, base_ + xe.off_s, normed, idx, gug, 2 * INTER, H, INTER, 0);
++        HM("1664:k_swiglu");
+         k_swiglu<<<grid1((size_t)P * INTER), 256, 0, g_stream>>>(gug, actg, P);
++        HM("1665:k_exp_gemv_mx");
+         k_exp_gemv_mx<<<dim3(H / 8, P), 256, 0, g_stream>>>(
+             base_ + ye.off_w, base_ + ye.off_s, actg, idx, yg, H, INTER, 0, 1);
+       }
++      HM("1668:k_moe_accum_pairs");
+       k_moe_accum_pairs<<<grid1((size_t)S * H), 256, 0, g_stream>>>(moe_out, yg, wsel, S);
+       if (profile) SYNC("moe_acc");
+     } else if (xgemv && S <= 8 && false) {
+       int P = S * TOPK;
++      HM("1672:k_exp_gemv");
+       k_exp_gemv<<<dim3(2 * INTER / 8, P), 256, (size_t)H * 4, g_stream>>>(exp_w13[L], normed, idx, gug, 2 * INTER, H, 0);
++      HM("1673:k_swiglu");
+       k_swiglu<<<grid1((size_t)P * INTER), 256, 0, g_stream>>>(gug, actg, P);
++      HM("1674:k_exp_gemv");
+       k_exp_gemv<<<dim3(H / 8, P), 256, (size_t)INTER * 4, g_stream>>>(exp_w2[L], actg, idx, yg, H, INTER, 1);
++      HM("1675:k_moe_accum_pairs");
+       k_moe_accum_pairs<<<grid1((size_t)S * H), 256, 0, g_stream>>>(moe_out, yg, wsel, S);
+     } else {
++    HM("1677:memset");
+     CUDA_CHECK(cudaMemsetAsync(counts, 0, NEXP * 4, g_stream));
++    HM("1678:k_moe_bucket");
+     k_moe_bucket<<<S, TOPK, 0, g_stream>>>(idx, counts, order, S, S * TOPK);
++    HM("after_bucket");
+     int hc[NEXP];
++    HM("1680:memcpy");
+     CUDA_CHECK(cudaMemcpyAsync(hc, counts, NEXP * 4, cudaMemcpyDeviceToHost, g_stream));
++    HM("1681:sync");
+     CUDA_CHECK(cudaStreamSynchronize(g_stream));
++    HM("after_moe_sync");
++    HM("1682:memset");
+     CUDA_CHECK(cudaMemsetAsync(moe_out, 0, N * 4, g_stream));
+     for (int e = 0; e < NEXP; e++) {
+       if (!hc[e]) continue;
+       int cnt = hc[e];
++      HM("1686:k_gather");
+       k_gather<<<cnt, 256, 0, g_stream>>>(normed, order, cnt, e, S * TOPK, xg);
++      HM("1687:gemm");
+       gemm(exp_w13[L] + (size_t)e * 2 * INTER * H, xg, gug, 2 * INTER, cnt, H);
++      HM("1688:k_swiglu");
+       k_swiglu<<<grid1((size_t)cnt * INTER), 256, 0, g_stream>>>(gug, actg, cnt);
++      HM("1689:gemm");
+       gemm(exp_w2[L] + (size_t)e * H * INTER, actg, yg, H, cnt, INTER);
++      HM("1690:k_scatter_add");
+       k_scatter_add<<<cnt, 256, 0, g_stream>>>(moe_out, yg, order, wsel, cnt, e, S * TOPK);
+     }
+     }
+     if (profile) SYNC("moe_ep");
+     if (record) {
++      HM("1695:k_cast");
+       k_cast<<<grid1(N), 256, 0, g_stream>>>(moe_out, tmp_bf, N);
+       if (L == 0) dump_row("09_moe", tmp_bf + (size_t)(S - 1) * H, 0);
++      HM("1697:k_sconv");
+       k_sconv<<<grid1((size_t)S * H), 256, 0, g_stream>>>(tmp_bf, w(pre + "post_mlp_convolution.conv1d.weight"),
+                                  convhist[set] + 3 * H * 3, projb, S, H);
++      HM("1699:k_sconv_hist");
+       k_sconv_hist<<<grid1(H), 256, 0, g_stream>>>(tmp_bf, convhist[set] + 3 * H * 3, S, H);
++      HM("1700:k_final_add");
+       k_final_add<<<grid1(N), 256, 0, g_stream>>>(hid, res, projb, S);
+     } else {
++      HM("1702:k_tail_fused");
+       k_tail_fused<<<grid1(N), 256, 0, g_stream>>>(moe_out, w(pre + "post_mlp_convolution.conv1d.weight"),
+                                    convhist[set] + 3 * H * 3, res, hid, S, H);
++      HM("1704:k_tail_hist");
+       k_tail_hist<<<grid1(H), 256, 0, g_stream>>>(moe_out, convhist[set] + 3 * H * 3, S, H);
+     }
++    HM("1706:k_noop");
+     for (int x_ = 0; x_ < extra_launches; x_++) k_noop<<<1, 32, 0, g_stream>>>();
+     if (profile) SYNC("final_add");
+     if (profile && getenv("ASUNARO_LAYER_TRACE")) {
+@@ -1847,6 +1953,7 @@
+ 
+   int n = (int)prompt.size();
+   if (warm_flag) e.forward(prompt.data(), std::min<int>(64, n), 0, false);  // warm cublasLt + lazy casts
++  g_hg.clear(); g_ht_on = false;
+   auto t0 = std::chrono::steady_clock::now();
+   std::vector<int> out;
+   for (int off = 0; off < n; off += chunk_flag) {
+@@ -1912,12 +2019,31 @@
+       a.first += ms;
+       a.second++;
+     }
++
+     fprintf(stderr, "EVT total stream span %.1f ms over %zu boundaries\n", span, g_evs.size());
+     for (auto& kv : agg)
+       fprintf(stderr, "EVT %-14s %8.1f ms  %5d calls  %6.3f ms/call\n", kv.first.c_str(),
+               kv.second.first, kv.second.second,
+               kv.second.second ? kv.second.first / kv.second.second : 0.0);
+   }
++  if (prof_flag && !g_hg.empty()) {
++    std::map<std::string, std::array<double,3>> ha;  // sum ms, count, max ms
++    double tot = 0;
++    for (auto& g : g_hg) { auto& a = ha[g.tag]; a[0]+=g.ms; a[1]+=1; if (g.ms>a[2]) a[2]=g.ms; tot+=g.ms; }
++    std::vector<std::pair<std::string,std::array<double,3>>> hv(ha.begin(), ha.end());
++    std::sort(hv.begin(), hv.end(), [](auto& x, auto& y){ return x.second[0] > y.second[0]; });
++    fprintf(stderr, "HOST total gap %.1f ms over %zu stamps\n", tot, g_hg.size());
++    size_t lim = hv.size() < 18 ? hv.size() : 18;
++    fprintf(stderr, "HOST top gaps: tag sum_ms n avg_us max_us\n");
++    for (size_t k = 0; k < lim; k++)
++      fprintf(stderr, "HOST %-28s %8.2f %5d %8.2f %8.2f\n", hv[k].first.c_str(),
++              hv[k].second[0], (int)hv[k].second[1], 1000*hv[k].second[0]/hv[k].second[1], 1000*hv[k].second[2]);
++    std::sort(hv.begin(), hv.end(), [](auto& x, auto& y){ return x.second[2] > y.second[2]; });
++    fprintf(stderr, "HOST worst single gaps: tag max_us n avg_us\n");
++    for (size_t k = 0; k < lim; k++)
++      fprintf(stderr, "HOSTMAX %-24s %8.2f %5d %8.2f\n", hv[k].first.c_str(),
++              1000*hv[k].second[2], (int)hv[k].second[1], 1000*hv[k].second[0]/hv[k].second[1]);
++  }
+   printf("prefill %.1f tok in %.3f s (%.1f tok/s)\n", (double)prompt.size(), prefill_s,
+          prompt.size() / prefill_s);
+   printf("decode %d tok in %.3f s (%.2f tok/s)\n", maxnew, dec_s, maxnew / dec_s);
