@@ -102,6 +102,31 @@ int main() {
     printf("attn mma           S=%-4d %10.4f ms  %6.1f TFLOPS\n", S, tm, fl / tm / 1e9);
     printf("attn scalar        S=%-4d %10.4f ms  %6.1f TFLOPS\n", S, ts, fl / ts / 1e9);
 
+    // --- elementwise / small kernels in one layer call, S=512 shape
+    {
+      size_t N = (size_t)S * H;
+      bf16 *a, *b, *c; float *fa;
+      cudaMalloc(&a, N * 2); cudaMalloc(&b, N * 2); cudaMalloc(&c, N * 2); cudaMalloc(&fa, N * 4);
+      cudaMemset(a, 0x10, N * 2); cudaMemset(b, 0x10, N * 2);
+      bf16* wb; cudaMalloc((void**)&wb, 3 * H * 2); cudaMemset(wb, 0x10, 3 * H * 2);
+      int* qd; cudaMalloc((void**)&qd, 4); cudaMemset(qd, 0, 4);
+      cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+      auto bench = [&](const char* name, auto fn) {
+        fn(); cudaDeviceSynchronize();
+        cudaEventRecord(e0, 0);
+        for (int r = 0; r < 30; r++) fn();
+        cudaEventRecord(e1, 0); cudaEventSynchronize(e1);
+        float ms = 0; cudaEventElapsedTime(&ms, e0, e1); ms /= 30.f;
+        printf("  %-22s %8.4f ms  %6.1f GB/s\n", name, ms, (double)N * 4 / ms / 1e6);
+      };
+      bench("k_rmsnorm", [&] { k_rmsnorm<<<S, 256, 256 * 4, 0>>>(fa, wb, b, H); });
+      bench("k_cast f32->bf16", [&] { k_cast<<<grid1(N), 256, 0, 0>>>(fa, b, N); });
+      bench("k_gate_mul", [&] { k_gate_mul<<<grid1(N), 256, 0, 0>>>(a, b, N); });
+      bench("k_final_add", [&] { k_final_add<<<grid1(N), 256, 0, 0>>>(b, fa, a, S); });
+      bench("k_sconv", [&] { k_sconv<<<grid1(H), 256, 0, 0>>>(b, wb, (float*)fa, a, S, H); });
+      cudaFree(a); cudaFree(b); cudaFree(c); cudaFree(fa);
+    }
+
     // q projection: out = NH*DH (3072) if engine uses 4096? engine passes NH*DH, K=H=2304
     bf16 *Wq, *xq, *yq;
     cudaMalloc(&Wq, (size_t)(NH * DH) * H * 2);
