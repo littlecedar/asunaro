@@ -849,6 +849,39 @@ __global__ void k_final_add(bf16* hid, const float* res, const bf16* conv, int S
 }
 
 // blocks[s][5][H] -> contiguous dst[s][cnt][H] starting at block b0
+// fused post-MoE tail: float->bf16 cast, 4-tap depthwise conv, and the residual add in one
+// sweep. Replaces k_cast + k_sconv + k_final_add, three launch boundaries on the same data.
+__global__ void k_tail_fused(const float* moe_out, const bf16* w, float* hist, const float* res,
+                             bf16* hid, int S, int C) {
+  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= (size_t)S * C) return;
+  int s = (int)(i / C), c = (int)(i % C);
+  float xin = __bfloat162float(__float2bfloat16(moe_out[i]));
+  float h2 = s >= 1 ? __bfloat162float(__float2bfloat16(moe_out[i - C])) : hist[c * 3 + 2];
+  float h1 = s >= 2 ? __bfloat162float(__float2bfloat16(moe_out[i - 2 * C]))
+                    : (s == 1 ? hist[c * 3 + 2] : hist[c * 3 + 1]);
+  float h0 = s >= 3 ? __bfloat162float(__float2bfloat16(moe_out[i - 3 * C]))
+                    : (s == 2 ? hist[c * 3 + 2] : (s == 1 ? hist[c * 3 + 1] : hist[c * 3 + 0]));
+  float acc = __bfloat162float(w[c * 4 + 3]) * xin + __bfloat162float(w[c * 4 + 2]) * h2 +
+              __bfloat162float(w[c * 4 + 1]) * h1 + __bfloat162float(w[c * 4 + 0]) * h0;
+  hid[i] = __float2bfloat16(res[i] + __bfloat162float(__float2bfloat16((acc + xin) * 0.4472135955f)));
+}
+__global__ void k_tail_hist(const float* moe_out, float* hist, int S, int C) {
+  int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= C) return;
+  if (S >= 3) {
+    for (int k = 0; k < 3; k++)
+      hist[c * 3 + k] = __bfloat162float(__float2bfloat16(moe_out[(size_t)(S - 3 + k) * C + c]));
+    return;
+  }
+  float v[3] = {hist[c * 3 + 0], hist[c * 3 + 1], hist[c * 3 + 2]};
+  for (int s = 0; s < S; s++) {
+    v[0] = v[1]; v[1] = v[2];
+    v[2] = __bfloat162float(__float2bfloat16(moe_out[(size_t)s * C + c]));
+  }
+  for (int k = 0; k < 3; k++) hist[c * 3 + k] = v[k];
+}
+
 __global__ void k_blocks_slice(bf16* dst, const bf16* blocks, int b0, int cnt, int S) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= (size_t)S * cnt * H) return;
@@ -1602,12 +1635,18 @@ void Engine::forward(const int* host_ids, int S, int qstart, bool record) {
     }
     }
     if (profile) SYNC("moe_ep");
-    k_cast<<<grid1(N), 256, 0, g_stream>>>(moe_out, tmp_bf, N);
-    if (L == 0) dump_row("09_moe", tmp_bf + (size_t)(S - 1) * H, 0);
-    k_sconv<<<grid1((size_t)S * H), 256, 0, g_stream>>>(tmp_bf, w(pre + "post_mlp_convolution.conv1d.weight"),
-                               convhist[set] + 3 * H * 3, projb, S, H);
-    k_sconv_hist<<<grid1(H), 256, 0, g_stream>>>(tmp_bf, convhist[set] + 3 * H * 3, S, H);
-    k_final_add<<<grid1(N), 256, 0, g_stream>>>(hid, res, projb, S);
+    if (record) {
+      k_cast<<<grid1(N), 256, 0, g_stream>>>(moe_out, tmp_bf, N);
+      if (L == 0) dump_row("09_moe", tmp_bf + (size_t)(S - 1) * H, 0);
+      k_sconv<<<grid1((size_t)S * H), 256, 0, g_stream>>>(tmp_bf, w(pre + "post_mlp_convolution.conv1d.weight"),
+                                 convhist[set] + 3 * H * 3, projb, S, H);
+      k_sconv_hist<<<grid1(H), 256, 0, g_stream>>>(tmp_bf, convhist[set] + 3 * H * 3, S, H);
+      k_final_add<<<grid1(N), 256, 0, g_stream>>>(hid, res, projb, S);
+    } else {
+      k_tail_fused<<<grid1(N), 256, 0, g_stream>>>(moe_out, w(pre + "post_mlp_convolution.conv1d.weight"),
+                                   convhist[set] + 3 * H * 3, res, hid, S, H);
+      k_tail_hist<<<grid1(H), 256, 0, g_stream>>>(moe_out, convhist[set] + 3 * H * 3, S, H);
+    }
     for (int x_ = 0; x_ < extra_launches; x_++) k_noop<<<1, 32, 0, g_stream>>>();
     if (profile) SYNC("final_add");
     if (profile && getenv("ASUNARO_LAYER_TRACE")) {
