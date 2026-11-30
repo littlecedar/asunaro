@@ -107,16 +107,35 @@ __global__ void k_kv_norm(bf16* x, int is_key) {
 }
 
 // depthwise causal conv k=4, fp32 weights, 3-deep history per channel; (conv+x)/sqrt(5)
+// one thread per (position, channel): the 4 taps are a gather, so the position loop
+// parallelises. The old version ran one thread per channel and serialised S steps, which
+// used 9 blocks of 48 SMs and measured 50 GB/s against 570 for its sibling passes.
 __global__ void k_sconv(const bf16* x, const bf16* w, float* hist, bf16* y, int S, int C) {
+  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= (size_t)S * C) return;
+  int s = (int)(i / C), c = (int)(i % C);
+  float xin = __bfloat162float(x[i]);
+  // hist holds x[s-3], x[s-2], x[s-1] for the first position, so each tap falls back into it
+  float h2 = s >= 1 ? __bfloat162float(x[i - C]) : hist[c * 3 + 2];
+  float h1 = s >= 2 ? __bfloat162float(x[i - 2 * C]) : (s == 1 ? hist[c * 3 + 2] : hist[c * 3 + 1]);
+  float h0 = s >= 3 ? __bfloat162float(x[i - 3 * C])
+                    : (s == 2 ? hist[c * 3 + 2] : (s == 1 ? hist[c * 3 + 1] : hist[c * 3 + 0]));
+  float acc = __bfloat162float(w[c * 4 + 3]) * xin + __bfloat162float(w[c * 4 + 2]) * h2 +
+              __bfloat162float(w[c * 4 + 1]) * h1 + __bfloat162float(w[c * 4 + 0]) * h0;
+  y[i] = __float2bfloat16((acc + xin) * 0.4472135955f);
+}
+
+// history shift after the conv: the last three inputs, or the tail of old hist ++ x when S < 3
+__global__ void k_sconv_hist(const bf16* x, float* hist, int S, int C) {
   int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= C) return;
-  for (int s = 0; s < S; s++) {
-    float xin = __bfloat162float(x[(size_t)s * C + c]);
-    float acc = __bfloat162float(w[c * 4 + 3]) * xin + __bfloat162float(w[c * 4 + 2]) * hist[c * 3 + 2] +
-                __bfloat162float(w[c * 4 + 1]) * hist[c * 3 + 1] + __bfloat162float(w[c * 4 + 0]) * hist[c * 3 + 0];
-    hist[c * 3 + 0] = hist[c * 3 + 1]; hist[c * 3 + 1] = hist[c * 3 + 2]; hist[c * 3 + 2] = xin;
-    y[(size_t)s * C + c] = __float2bfloat16((acc + xin) * 0.4472135955f);
+  if (S >= 3) {
+    for (int k = 0; k < 3; k++) hist[c * 3 + k] = __bfloat162float(x[(size_t)(S - 3 + k) * C + c]);
+    return;
   }
+  float v[3] = {hist[c * 3 + 0], hist[c * 3 + 1], hist[c * 3 + 2]};
+  for (int s = 0; s < S; s++) { v[0] = v[1]; v[1] = v[2]; v[2] = __bfloat162float(x[(size_t)s * C + c]); }
+  for (int k = 0; k < 3; k++) hist[c * 3 + k] = v[k];
 }
 
 // dynamic conv (full layers): taps static + per-token, divisor 3
@@ -1415,10 +1434,15 @@ void Engine::forward(const int* host_ids, int S, int qstart, bool record) {
                                             convhist[set] + H * 3, vb, S, NKV * DH);
     if (profile) SYNC("vconv");
     } else {
-      k_sconv<<<grid1(NKV * DH), 256, 0, g_stream>>>(kb, w(pre + "self_attn.k_proj.sconv.conv1d.weight"),
-                                        convhist[set] + 0, kb, S, NKV * DH);
-      k_sconv<<<grid1(NKV * DH), 256, 0, g_stream>>>(vb, w(pre + "self_attn.v_proj.sconv.conv1d.weight"),
-                                        convhist[set] + H * 3, vb, S, NKV * DH);
+      // the conv gathers from neighbouring positions, so an in-place pass would race itself
+      k_sconv<<<grid1((size_t)S * NKV * DH), 256, 0, g_stream>>>(kb, w(pre + "self_attn.k_proj.sconv.conv1d.weight"),
+                                        convhist[set] + 0, tmp_bf, S, NKV * DH);
+      k_sconv_hist<<<grid1(NKV * DH), 256, 0, g_stream>>>(kb, convhist[set] + 0, S, NKV * DH);
+      CUDA_CHECK(cudaMemcpyAsync(kb, tmp_bf, (size_t)S * NKV * DH * 2, cudaMemcpyDeviceToDevice, g_stream));
+      k_sconv<<<grid1((size_t)S * NKV * DH), 256, 0, g_stream>>>(vb, w(pre + "self_attn.v_proj.sconv.conv1d.weight"),
+                                        convhist[set] + H * 3, tmp_bf, S, NKV * DH);
+      k_sconv_hist<<<grid1(NKV * DH), 256, 0, g_stream>>>(vb, convhist[set] + H * 3, S, NKV * DH);
+      CUDA_CHECK(cudaMemcpyAsync(vb, tmp_bf, (size_t)S * NKV * DH * 2, cudaMemcpyDeviceToDevice, g_stream));
     }
     if (L == 5) dump_row("L5_q", qb + (size_t)(S - 1) * NH * DH, 0, NH * DH);
     k_kv_norm<<<dim3(S, NKV), 128, 128 * 4, g_stream>>>(kb, 1);
@@ -1467,8 +1491,9 @@ void Engine::forward(const int* host_ids, int S, int qstart, bool record) {
     gemm(w(pre + "self_attn.o_proj.linear.weight"), att, projb, H, S, NH * DH);
     if (L == 5) dump_row("L5_att", projb + (size_t)(S - 1) * H, 0);
     if (L == 0) dump_row("05_oproj", projb + (size_t)(S - 1) * H, 0);
-    k_sconv<<<grid1(H), 256, 0, g_stream>>>(projb, w(pre + "post_attention_convolution.conv1d.weight"),
+    k_sconv<<<grid1((size_t)S * H), 256, 0, g_stream>>>(projb, w(pre + "post_attention_convolution.conv1d.weight"),
                                convhist[set] + 2 * H * 3, tmp_bf, S, H);
+    k_sconv_hist<<<grid1(H), 256, 0, g_stream>>>(projb, convhist[set] + 2 * H * 3, S, H);
     if (L % 6 == 0) {
       k_block_append<<<grid1(N), 256, 0, g_stream>>>(blocks, hid, nb, S);
       nb++;
@@ -1579,8 +1604,9 @@ void Engine::forward(const int* host_ids, int S, int qstart, bool record) {
     if (profile) SYNC("moe_ep");
     k_cast<<<grid1(N), 256, 0, g_stream>>>(moe_out, tmp_bf, N);
     if (L == 0) dump_row("09_moe", tmp_bf + (size_t)(S - 1) * H, 0);
-    k_sconv<<<grid1(H), 256, 0, g_stream>>>(tmp_bf, w(pre + "post_mlp_convolution.conv1d.weight"),
+    k_sconv<<<grid1((size_t)S * H), 256, 0, g_stream>>>(tmp_bf, w(pre + "post_mlp_convolution.conv1d.weight"),
                                convhist[set] + 3 * H * 3, projb, S, H);
+    k_sconv_hist<<<grid1(H), 256, 0, g_stream>>>(tmp_bf, convhist[set] + 3 * H * 3, S, H);
     k_final_add<<<grid1(N), 256, 0, g_stream>>>(hid, res, projb, S);
     for (int x_ = 0; x_ < extra_launches; x_++) k_noop<<<1, 32, 0, g_stream>>>();
     if (profile) SYNC("final_add");
