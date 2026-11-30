@@ -19,9 +19,9 @@ import subprocess
 import sys
 
 
-def run(engine, model, manifest, prompt, ctx, max_new, container=None):
+def run(engine, model, manifest, prompt, ctx, max_new, container=None, extra=()):
     cmd = [engine, "--model", model, "--manifest", manifest, "--tokens", prompt,
-           "--ctx", str(ctx), "--max-new", str(max_new)]
+           "--ctx", str(ctx), "--max-new", str(max_new), *extra]
     if container:  # engine lives in a container that has no python; the harness runs outside
         cmd = ["docker", "exec", container, "bash", "-lc", "cd /work && " + shlex.join(cmd)]
     out = subprocess.run(cmd, capture_output=True, text=True).stdout
@@ -41,10 +41,11 @@ def main():
     ap.add_argument("--max-new", default=256, type=int)
     ap.add_argument("--ref", required=True)
     ap.add_argument("--container", default=None, help="docker container that holds the engine")
+    ap.add_argument("--engine-arg", action="append", default=[], help="extra engine flag, repeatable")
     ap.add_argument("--save", action="store_true")
     a = ap.parse_args()
 
-    got = run(a.engine, a.model, a.manifest, a.prompt, a.ctx, a.max_new, a.container)
+    got = run(a.engine, a.model, a.manifest, a.prompt, a.ctx, a.max_new, a.container, a.engine_arg)
 
     if a.save:
         with open(a.ref, "w") as f:
