@@ -7,26 +7,28 @@ build" of this note; it is not rebuilt from `102ad19` during these runs.
 Hardware: `spark-383f` for the chunk sweep (GB10, sm_121a, CUDA 13.0 in the
 `asubuild` container) and `spark-41e1` for the synthetic chain (same GB10
 generation, CUDA 13.0, idle). Model: `thinkingmachines/Inkling-2-Mini`,
-26.4B parameters, NVFP4 experts, MXFP8 on the last four layers. Baseline for the
-same node and harness: SGLang's prebuilt `inkling-2-mini` image at ~8,500 tok/s
-on a 1k prompt, against Asunaro's 2,363 tok/s (`README.md`, measured 2026-11-29).
+26.4B parameters, NVFP4 experts, MXFP8 on the last four layers. Baseline on the
+same class of node, same checkpoint: SGLang's prebuilt `inkling-2-mini` image at
+2,730 tok/s on a 1.006k prompt against Asunaro's 2,363, and 3,597 against 1,649
+at 8k (`README.md`, measured 2026-11-29).
 
-The question this file answers: where is the remaining ~3.5x prefill gap, and what
-does published work say about closing gaps of that size?
+The question this file answers: where the remaining 15% at 1k prefill comes from,
+and what published work says about closing a gap that widens to 2.2x at 8k.
 
 ## Baseline correction: the 3.5x does not reproduce
 
-The README's comparison quotes SGLang at ~8,500 tok/s on a 1k prompt. That line
-was not re-measured for this note; the SGLang arm of the same study ran the same
-checkpoint and harness on the same quiet node on 2026-11-29 and measured
-**2,590 tok/s on a 1.1k prompt and 3,402 tok/s on a 5.3k prompt** with
-graph-replay prefill, and 2,765 / 3,532 tok/s with prefill graphs disabled. That
-puts Asunaro's 2,363 tok/s at 1k within about 10% of SGLang, not 3.5x behind.
-The gap opens with context length, where SGLang keeps climbing and Asunaro falls
-from 2,363 to 1,649 tok/s at 8k. The 8,500 figure is retired for planning; the
-same-recipe measurement replaces it. The rest of this file therefore treats the
-gap as "about 10% at 1k on the current build, larger at 5k and beyond", and the
-survey below is read with that size in mind.
+The README's comparison once quoted SGLang at ~8,500 tok/s on a 1k prompt. That
+line never reproduced: the SGLang arm of the same study ran the same checkpoint
+on a quiet node of the same class on 2026-11-29, driven through `/generate` with
+`/flush_cache` before every sample, and its own `meta_info.prefill_latency`
+measured **2,730 tok/s on a 1.006k prompt and 3,597 tok/s on a 7.974k prompt**.
+Single-stream decode measured **94 tok/s** there against Asunaro's 40.7. That
+puts Asunaro's 2,363 tok/s at 1k about 15% behind SGLang, not 3.5x, 2.2x behind
+at 8k where Asunaro falls from 2,363 to 1,649 tok/s, and 2.3x behind on decode.
+The 8,500 figure is retired for planning; the same-recipe measurement replaces
+it. The rest of this file therefore treats the prefill gap as "about 15% at 1k
+on the current build, 2.2x at 8k", and the survey below is read with that size
+in mind.
 
 Attribution: the SGLang numbers are the coordinated SGLang arm's measurement in
 this study, not a run in this file. The Asunaro numbers are this engine's.
@@ -389,10 +391,10 @@ and the MoE is not the wall. The manifest arithmetic still explains why keeping
 the experts quantized would bound the worst case, but it is not the measured
 cost here.
 
-### 4. Case studies of closing a 3x to 4x gap
+### 4. Case studies of closing a multi-x gap
 
-The measured gap in this study is about 10% at 1k and opens with context, not the
-3.5x the README quoted. The case studies below are still the right reference for
+The measured gap in this study is about 15% at 1k and 2.2x at 8k, not the 3.5x
+the README once quoted. The case studies below are still the right reference for
 the size of win a kernel rebuild can produce, but they should be read as upper
 bounds for a decode-shaped or training-shaped workload, not as the size of the
 job here.
@@ -430,7 +432,7 @@ on this checkpoint exists that this survey could find.
 
 ### What the literature does not show
 
-No published engine closes a 3.5x single-stream prefill gap on a small batch by
+No published engine closes a 2x single-stream prefill gap on a small batch by
 merging launches alone. The large published multiples are decode megakernels at
 batch 1, a training MoE rebuild on hardware with `tcgen05`, or attention kernels
 where attention dominates. The consistent pattern is that a multiple-sized win
@@ -440,8 +442,8 @@ that share for the shapes this engine actually runs.
 
 ## Ranked changes
 
-The gap this study actually has is about 10% at 1k and opens with context, not
-3.5x. The host-gap table rules out host launch overhead as the explanation: the
+The gap this study actually has is about 15% at 1k and 2.2x at 8k. The host-gap
+table rules out host launch overhead as the explanation: the
 pure-host total is 42.7 ms of a 425 ms prefill, 10%, and the single largest host
 gap is a wait for GPU work. The changes below are ranked by the measured GPU time
 they can reach, not by how often they are proposed.
@@ -449,8 +451,8 @@ they can reach, not by how often they are proposed.
 1. **Dispatch the tensor-core attention kernel and rebuild the long-context
    attention path.** Evidence: the event table puts attention at 1.103 ms per
    layer call at 1k, the second-largest GPU interval, and it grows with KV length;
-   the SGLang arm is 2,590 tok/s at 1.1k and 3,402 at 5.3k while Asunaro falls
-   from 2,363 to 1,649 tok/s at 8k, so the gap is context-shaped. `src/attn_mma.inc`
+   the SGLang arm is 2,730 tok/s at 1.006k and 3,597 at 7.974k while Asunaro
+   falls from 2,363 to 1,649 tok/s at 8k, so the gap is context-shaped. `src/attn_mma.inc`
    already measures 2.8x over the scalar kernel and is gate-clean at 32 and 256
    tokens; it waits on the reorder gate at 1024. The instruction class it uses
    (`mma.sync.m16n8k16`) is the one sm_121 actually has.
