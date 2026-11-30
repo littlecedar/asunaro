@@ -116,3 +116,67 @@ per-stage CUDA events (recorded on the stream, no per-stage sync) and re-measure
 call. That is an hour of work and one boot, and it decides between the two plans. Everything
 above is sized on an instrument that cannot yet answer the question it poses.
 
+## The gate for numerical changes
+
+The engine's gates have been bit-identity: same prompt, same token ids, at 32, 256 and 1024
+tokens, with `src/gate.py` naming the first token that differs rather than reporting a hash
+mismatch. That is the right gate for most work and the wrong gate for one class of it. Any
+change that reorders a reduction — fusing two kernels that each accumulate in a different
+order, moving a dot product from a warp shuffle onto tensor cores, replacing a block reduction
+with a different block shape — changes the floating-point result by construction. Bit-identity
+would reject a mathematically sound change every time. The rule below splits the two cases
+instead of weakening either.
+
+### 1. Reference-first
+
+A change that does not reorder any reduction must be **bit-identical** at 32, 256 and 1024
+tokens against the recorded references, and the harness must say so:
+
+```sh
+python3 src/gate.py --container asubuild --model M \
+    --prompt oracle/prompt_short.txt --max-new 256 --ref oracle/gate_short_256.txt
+python3 src/gate.py --container asubuild --model M \
+    --prompt oracle/prompt_1k.txt   --max-new 1024 --ref oracle/gate_1k_1024.txt
+```
+
+Plus the 32-token oracle golden (`oracle/golden_short_ids.txt`) and the cosine table. Exit
+status is 0 only on a full match. Divergence at any length is a defect: hunt it, do not argue
+with it.
+
+### 2. Reorder changes
+
+A change known to reorder a reduction may diverge, but it must be *shown* to diverge for the
+right reason. For each length, record:
+
+- the first differing token index and both ids (the harness already reports this);
+- the oracle's logit margin at that token — the gap between its top-1 and top-2 logits;
+- the cosine between the engine's and the reference hidden state at that step;
+- the largest absolute difference in logits across all compared steps, which is the number
+  that stands in for "this engine's noise floor" and has to be named in the change.
+
+Adopt the change only when the divergence sits where the margin is **below that measured
+noise**: the token was not decided by more than the reordering can move. The divergence must
+also be bounded — a second or later token that differs within the same run, or a cosine that
+falls materially below the 0.995 invariant, means the change is a defect and gets hunted, not
+excused.
+
+### 3. The worked example
+
+A fused block-residual kernel replaced a three-pass sequence (RMS normalisation, an fp32
+GEMV, and an apply pass) with one kernel doing all three, and cut the stage from 1.015 to
+0.165 ms per call — 84 %. It passed the 32-token gate, and it failed the 256-token gate:
+differing token **100**, reference `149884` against engine `150787`, identical prefix 100/256,
+reproduced on repeat runs of both builds. The 1024-token continuation on the second prompt was
+bit-identical, so the change was not systematically wrong; it tipped one near-tie.
+
+It was reverted, and that was correct at the time, because **the margin at token 100 was never
+measured** — nobody could say whether that token was decided by more than the reordering could
+move. That measurement is now mandatory before a reorder change is judged. A reverted 84 %
+stage win is the price of not having it, and a shipped token flip would have been the price of
+the opposite mistake.
+
+The same discipline applies to the tensor-core attention kernel waiting in `src/attn_mma.inc`:
+it is 2.8x the scalar kernel and gate-clean at 32 and 256, and it still has to pass the
+reorder gate at all three lengths with margins measured before it may be dispatched.
+
+
