@@ -10,10 +10,9 @@ Status: a research spike. Nothing here is a product and there is no support comm
 Decode is at parity with the prebuilt SGLang engine on one GB10; prefill is about four times
 short of it. Both numbers are measured in this repository, on this machine, and dated.
 
-Publication is deliberate and pending: the tree goes public once prefill has had the pass it
-has not yet had. It is about four times behind the prebuilt engine on the same box, and a
-repository that says so plainly is worth more than one that ships quietly and is measured
-later by someone else.
+The tree is public. Prefill is still about four times behind the prebuilt engine on the same
+box, and a repository that says so plainly is worth more than one that ships quietly and is
+measured later by someone else.
 
 ## Why it exists
 
